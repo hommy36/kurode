@@ -1,0 +1,18 @@
+[package]
+name = "kurode-review"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+git2.workspace = true
+kurode-config = { path = "../config" }
+kurode-core = { path = "../core" }
+notify.workspace = true
+similar.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

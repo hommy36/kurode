@@ -1,0 +1,21 @@
+[package]
+name = "kurode-ui"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+kurode-config = { path = "../config" }
+kurode-core = { path = "../core" }
+kurode-review = { path = "../review" }
+kurode-syntax = { path = "../syntax" }
+kurode-term = { path = "../term" }
+ratatui.workspace = true
+thiserror.workspace = true
+unicode-segmentation.workspace = true
+unicode-width.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+tokio.workspace = true

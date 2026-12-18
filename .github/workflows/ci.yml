@@ -1,0 +1,141 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  test:
+    name: Test (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, macos-latest, ubuntu-latest]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@v2
+      - name: Format check
+        run: cargo fmt --all -- --check
+      - name: Clippy
+        run: cargo clippy --workspace --all-targets --locked -- -D warnings
+      - name: Tests
+        run: cargo test --workspace --locked
+
+  msrv:
+    name: MSRV (Rust 1.91)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@1.91.0
+      - uses: Swatinem/rust-cache@v2
+      - name: Check workspace on MSRV
+        run: cargo check --workspace --all-targets --locked
+
+  linux-musl:
+    name: Static Linux MUSL build
+    runs-on: ubuntu-latest
+    env:
+      # libgit2 (vendored-libgit2), mlua and tree-sitter grammars compile C
+      # sources through the cc crate and honor the target-specific CC var.
+      CC_x86_64_unknown_linux_musl: musl-gcc
+      CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_LINKER: musl-gcc
+      LIBZ_SYS_STATIC: "1"
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install MUSL toolchain
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y musl-tools pkg-config build-essential file
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-unknown-linux-musl
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: linux-musl
+      - name: Build static binary
+        run: cargo build --release --locked --target x86_64-unknown-linux-musl
+      - name: Verify static linking and smoke test
+        run: |
+          set -euo pipefail
+          binary=target/x86_64-unknown-linux-musl/release/kurode
+          file_output=$(file "$binary")
+          printf '%s\n' "$file_output"
+          if ! grep -Eq 'statically linked|static-pie linked' <<<"$file_output"; then
+            echo "error: $binary is not statically linked" >&2
+            exit 1
+          fi
+          readelf_output=$(readelf -l "$binary")
+          if grep -q 'INTERP' <<<"$readelf_output"; then
+            echo "error: $binary contains a dynamic interpreter (PT_INTERP)" >&2
+            exit 1
+          fi
+          "$binary" --version
+      - uses: actions/upload-artifact@v4
+        with:
+          name: kurode-x86_64-unknown-linux-musl
+          path: target/x86_64-unknown-linux-musl/release/kurode
+
+  release-binaries:
+    name: Release build (${{ matrix.os }})
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: test
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-latest
+            artifact: kurode-x86_64-pc-windows-msvc
+            path: target/release/kurode.exe
+          - os: macos-latest
+            artifact: kurode-aarch64-apple-darwin
+            path: target/release/kurode
+          - os: ubuntu-latest
+            artifact: kurode-x86_64-unknown-linux-gnu
+            path: target/release/kurode
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Build release binary
+        run: cargo build --release --locked
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.artifact }}
+          path: ${{ matrix.path }}
+
+  release:
+    name: Publish GitHub release
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [linux-musl, release-binaries]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+      - name: Package artifacts
+        run: |
+          cd artifacts
+          for dir in */; do
+            name="${dir%/}"
+            if [ -f "$name/kurode" ]; then
+              chmod +x "$name/kurode"
+            fi
+            tar -czf "../${name}.tar.gz" -C "$name" .
+          done
+          cd ..
+          ls -l *.tar.gz
+      - uses: softprops/action-gh-release@v2
+        with:
+          files: "*.tar.gz"
