@@ -2883,6 +2883,8 @@ impl App {
             cols,
             rows,
             scrollback: self.config.terminal.scrollback_lines,
+            cell_width: self.config.terminal.cell_width_px,
+            cell_height: self.config.terminal.cell_height_px,
             palette: self.ui.theme.terminal.clone(),
         };
         match self.terminals.spawn(options) {
@@ -5123,9 +5125,21 @@ impl App {
     pub fn handle_review_event(&mut self, event: ReviewEvent) {
         match event {
             ReviewEvent::FilesChanged(paths) => {
-                let refreshed = self.review.refresh_paths_local(&paths);
+                let (refreshed, errors) = self.review.refresh_paths_local_report(&paths);
                 for review in refreshed {
                     self.apply_external_review(review);
+                }
+                if let Some(first) = errors.first() {
+                    let extra = if errors.len() > 1 {
+                        format!(" (+{} more)", errors.len() - 1)
+                    } else {
+                        String::new()
+                    };
+                    self.set_toast(
+                        ToastLevel::Warn,
+                        format!("Review refresh warning: {first}{extra}"),
+                        Duration::from_secs(4),
+                    );
                 }
                 self.schedule_tree_refresh();
                 self.schedule_git_refresh();
@@ -9572,7 +9586,7 @@ mod tests {
         let temp = workspace_fixture();
         let (mut app, _rx) = new_app(temp.path(), Config::default(), (140, 40));
         let initial = render_text(&mut app, 140, 40);
-        assert!(initial.contains("No AI CLI running"));
+        assert!(initial.contains("No AI session"));
         assert!(initial.contains("notes.txt"));
 
         // Alt+1 focuses Explorer; it starts on the "src" directory, Down moves to notes.txt.
@@ -16044,6 +16058,26 @@ fn main() {
             app.secondary_tabs[0].document.text(),
             "xalpha\n",
             "peer tab mirrors the visible primary edit"
+        );
+    }
+    #[test]
+    fn review_refresh_errors_surface_as_warning_toast() {
+        let temp = workspace_fixture();
+        let (mut app, _rx) = new_app(temp.path(), Config::default(), (140, 40));
+        let path = temp.path().join("notes.txt");
+        app.open_file(&path);
+        assert!(app.review.file_review(&path).is_some());
+        fs::write(&path, [0xff, 0xfe, 0xfd]).unwrap();
+        app.handle_review_event(ReviewEvent::FilesChanged(vec![path.clone()]));
+        assert!(
+            app.toast
+                .as_ref()
+                .is_some_and(|toast| toast.message.contains("Review refresh warning")),
+            "temporary review read errors must surface as a warning toast"
+        );
+        assert!(
+            app.review.file_review(&path).is_some(),
+            "the existing baseline review snapshot must be preserved"
         );
     }
 }

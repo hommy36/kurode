@@ -3,29 +3,45 @@
 //! Production servers are spawned as stdio child processes; tests use an
 //! in-memory duplex pipe speaking the exact same `Content-Length` framing.
 
+use std::collections::VecDeque;
 use std::env;
 use std::io::{self, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::sync::Arc;
 use std::sync::mpsc::{Receiver, Sender};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use crossbeam_channel::{
-    Receiver as CrossReceiver, RecvTimeoutError, Sender as CrossSender, bounded, unbounded,
-};
+use crossbeam_channel::{Receiver as CrossReceiver, Sender as CrossSender, bounded, unbounded};
 use serde_json::Value;
 
 use crate::protocol::{encode_message, read_message, write_message};
 
-/// A resolved executable and its argument vector.
+/// A resolved executable, its argument vector, and any environment variables
+/// required to launch it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ResolvedServerCommand {
     pub program: PathBuf,
     pub args: Vec<String>,
+    /// Extra environment variables that must be set on the spawned process
+    /// (Windows `.cmd`/`.bat` wrappers use these as quoting placeholders).
+    pub env: Vec<(String, String)>,
     pub display_name: String,
 }
+
+#[cfg(windows)]
+const CMD_ENV_SPACE: &str = "KURODE_LSP_CMD_SPACE";
+#[cfg(windows)]
+const CMD_ENV_TAB: &str = "KURODE_LSP_CMD_TAB";
+#[cfg(windows)]
+const CMD_ENV_LF: &str = "KURODE_LSP_CMD_LF";
+#[cfg(windows)]
+const CMD_ENV_CR: &str = "KURODE_LSP_CMD_CR";
+#[cfg(windows)]
+const CMD_ENV_QUOTE: &str = "KURODE_LSP_CMD_QUOTE";
+#[cfg(windows)]
+const CMD_ENV_PERCENT: &str = "KURODE_LSP_CMD_PERCENT";
 
 /// Find an executable on PATH (honoring `PATHEXT` on Windows) and wrap
 /// `.cmd`/`.bat` shims through `cmd.exe` like the PTY command resolver does.
@@ -49,18 +65,23 @@ pub fn resolve_server_command(cmd: &str, args: &[String]) -> Option<ResolvedServ
             .to_ascii_lowercase();
         if extension == "cmd" || extension == "bat" {
             let cmd_exe = find_executable("cmd").or_else(comspec)?;
-            let mut inner = cmd_quote_program(&program.to_string_lossy());
-            for arg in args {
-                inner.push(' ');
-                inner.push_str(&cmd_quote_argument(arg));
-            }
-            // With `/S`, cmd strips the first and last quote of the payload, so
-            // wrap the already-quoted command in one extra pair of quotes.
-            let payload = format!("\"{inner}\"");
-            let wrapped = vec!["/D".to_owned(), "/S".to_owned(), "/C".to_owned(), payload];
+            // `@` suppresses command echo without `call`'s second parse pass.
+            // Each token is made only of literal-safe characters plus
+            // `%KURODE_LSP_CMD_*%` placeholders expanded by cmd.exe after its
+            // metacharacter/percent parsing, so arguments reach the batch file
+            // as a single quoted argument even with `&`, `|`, quotes or `%VAR%`.
+            let mut wrapped = vec![
+                "/D".to_owned(),
+                "/S".to_owned(),
+                "/C".to_owned(),
+                "@".to_owned(),
+                cmd_wrap_arg(&program.to_string_lossy()),
+            ];
+            wrapped.extend(args.iter().map(|arg| cmd_wrap_arg(arg)));
             return Some(ResolvedServerCommand {
                 program: cmd_exe,
                 args: wrapped,
+                env: cmd_env(),
                 display_name,
             });
         }
@@ -68,6 +89,7 @@ pub fn resolve_server_command(cmd: &str, args: &[String]) -> Option<ResolvedServ
     Some(ResolvedServerCommand {
         program,
         args: args.to_vec(),
+        env: Vec::new(),
         display_name,
     })
 }
@@ -165,75 +187,50 @@ fn comspec() -> Option<PathBuf> {
 }
 
 #[cfg(windows)]
-fn cmd_quote_program(program: &str) -> String {
-    cmd_quote_inner(program, true)
+fn cmd_env() -> Vec<(String, String)> {
+    vec![
+        (CMD_ENV_SPACE.to_owned(), " ".to_owned()),
+        (CMD_ENV_TAB.to_owned(), "\t".to_owned()),
+        (CMD_ENV_LF.to_owned(), "\n".to_owned()),
+        (CMD_ENV_CR.to_owned(), "\r".to_owned()),
+        (CMD_ENV_QUOTE.to_owned(), "\"".to_owned()),
+        (CMD_ENV_PERCENT.to_owned(), "%".to_owned()),
+    ]
 }
 
+/// Encode one argv token for a `cmd.exe /C @ ...` command line.
+///
+/// The returned token contains no whitespace, quotes or raw percent/metachar
+/// sequences: whitespace, quotes and `%` are represented by environment
+/// placeholders (see [`cmd_env`]) that cmd.exe expands after parsing, and
+/// quotes inside the value are represented as two adjacent quote placeholders.
 #[cfg(windows)]
-fn cmd_quote_argument(argument: &str) -> String {
-    cmd_quote_inner(argument, false)
-}
-
-#[cfg(windows)]
-fn cmd_quote_inner(value: &str, force_quotes: bool) -> String {
-    if value.is_empty() {
-        return "\"\"".to_owned();
-    }
-    let needs_quotes = force_quotes
-        || value.chars().any(|ch| {
-            ch.is_whitespace()
-                || matches!(
-                    ch,
-                    '"' | '&' | '|' | '<' | '>' | '^' | '(' | ')' | '%' | '!' | ';' | ','
-                )
-        });
-    if !needs_quotes {
-        return value.to_owned();
-    }
-    let mut quoted = String::with_capacity(value.len() + 2);
-    quoted.push('"');
-    let mut backslashes = 0usize;
-    for ch in value.chars() {
+fn cmd_wrap_arg(arg: &str) -> String {
+    let mut output = String::with_capacity(arg.len() + 32);
+    push_cmd_env(&mut output, CMD_ENV_QUOTE);
+    for ch in arg.chars() {
         match ch {
-            '\\' => {
-                backslashes += 1;
-                quoted.push('\\');
-            }
+            ' ' => push_cmd_env(&mut output, CMD_ENV_SPACE),
+            '\t' => push_cmd_env(&mut output, CMD_ENV_TAB),
+            '\n' => push_cmd_env(&mut output, CMD_ENV_LF),
+            '\r' => push_cmd_env(&mut output, CMD_ENV_CR),
             '"' => {
-                for _ in 0..=backslashes {
-                    quoted.push('\\');
-                }
-                quoted.push('"');
-                backslashes = 0;
+                push_cmd_env(&mut output, CMD_ENV_QUOTE);
+                push_cmd_env(&mut output, CMD_ENV_QUOTE);
             }
-            _ => {
-                backslashes = 0;
-                quoted.push(ch);
-            }
+            '%' => push_cmd_env(&mut output, CMD_ENV_PERCENT),
+            _ => output.push(ch),
         }
     }
-    for _ in 0..backslashes {
-        quoted.push('\\');
-    }
-    quoted.push('"');
-    quoted
+    push_cmd_env(&mut output, CMD_ENV_QUOTE);
+    output
 }
 
 #[cfg(windows)]
-fn cmd_wrapped_payload(command: &ResolvedServerCommand) -> Option<&str> {
-    let name = command.program.file_name()?.to_string_lossy();
-    if !name.eq_ignore_ascii_case("cmd") && !name.eq_ignore_ascii_case("cmd.exe") {
-        return None;
-    }
-    if command.args.len() == 4
-        && command.args[0].eq_ignore_ascii_case("/D")
-        && command.args[1].eq_ignore_ascii_case("/S")
-        && command.args[2].eq_ignore_ascii_case("/C")
-    {
-        Some(command.args[3].as_str())
-    } else {
-        None
-    }
+fn push_cmd_env(output: &mut String, name: &str) {
+    output.push('%');
+    output.push_str(name);
+    output.push('%');
 }
 
 /// Platform lifecycle guard for a spawned server process, including child
@@ -256,22 +253,16 @@ pub fn spawn_process(command: &ResolvedServerCommand, root: &Path) -> io::Result
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::null());
+    for (key, value) in &command.env {
+        cmd.env(key, value);
+    }
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
         const CREATE_NO_WINDOW: u32 = 0x0800_0000;
         cmd.creation_flags(CREATE_NO_WINDOW);
-        if let Some(payload) = cmd_wrapped_payload(command) {
-            cmd.args(&command.args[..3]);
-            cmd.raw_arg(payload);
-        } else {
-            cmd.args(&command.args);
-        }
     }
-    #[cfg(not(windows))]
-    {
-        cmd.args(&command.args);
-    }
+    cmd.args(&command.args);
     #[cfg(unix)]
     {
         use std::os::unix::process::CommandExt;
@@ -304,39 +295,351 @@ pub fn spawn_process(command: &ResolvedServerCommand, root: &Path) -> io::Result
 }
 
 /// Writer wrapper that moves blocking pipe writes onto a dedicated thread so
-/// callers can bound every write with a timeout. A timed-out write can be
-/// recovered by terminating the child process, which closes the pipe and
-/// unblocks the writer thread.
+/// callers can bound every write with a timeout. Queued frames can be discarded
+/// and in-flight waits aborted when shutdown starts; terminating the child
+/// process then closes the pipe and unblocks the writer thread.
 pub(crate) struct TimedWriter {
-    jobs: CrossSender<WriteJob>,
+    control: WriterControl,
     join: Option<thread::JoinHandle<()>>,
 }
 
-enum WriteJob {
-    Frame(Vec<u8>, CrossSender<io::Result<()>>),
-    Close(CrossSender<()>),
+struct WriterState {
+    jobs: VecDeque<WriteJob>,
+    in_flight: Option<InFlight>,
+    shutting_down: bool,
+    aborted: bool,
+    closed: bool,
+    next_id: u64,
+}
+
+struct InFlight {
+    completion: Arc<JobCompletion>,
+    control: bool,
+}
+
+struct WriteJob {
+    id: u64,
+    kind: WriteJobKind,
+    control: bool,
+    completion: Arc<JobCompletion>,
+}
+
+enum WriteJobKind {
+    Frame(Vec<u8>),
+    Close,
+}
+
+struct JobCompletion {
+    result: Mutex<Option<io::Result<()>>>,
+    cond: Condvar,
+}
+
+impl JobCompletion {
+    fn new() -> Self {
+        Self {
+            result: Mutex::new(None),
+            cond: Condvar::new(),
+        }
+    }
+
+    fn complete(&self, result: io::Result<()>) {
+        let mut guard = self
+            .result
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if guard.is_none() {
+            *guard = Some(result);
+            self.cond.notify_all();
+        }
+    }
+
+    fn wait(&self, timeout: Duration) -> io::Result<()> {
+        let deadline = Instant::now() + timeout;
+        let mut guard = self
+            .result
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        loop {
+            if let Some(result) = guard.take() {
+                return result;
+            }
+            let now = Instant::now();
+            if now >= deadline {
+                return Err(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    "language server stdin write timed out",
+                ));
+            }
+            let (next, _) = self
+                .cond
+                .wait_timeout(guard, deadline - now)
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            guard = next;
+        }
+    }
+}
+
+/// Shared handle to a [`TimedWriter`] queue. The manager holds one so it can
+/// discard queued writes and release waiting writes when shutdown starts.
+#[derive(Clone)]
+pub(crate) struct WriterControl {
+    inner: Arc<WriterControlInner>,
+}
+
+struct WriterControlInner {
+    state: Mutex<WriterState>,
+    cond: Condvar,
+}
+
+impl WriterControl {
+    pub(crate) fn new() -> Self {
+        Self {
+            inner: Arc::new(WriterControlInner {
+                state: Mutex::new(WriterState {
+                    jobs: VecDeque::new(),
+                    in_flight: None,
+                    shutting_down: false,
+                    aborted: false,
+                    closed: false,
+                    next_id: 0,
+                }),
+                cond: Condvar::new(),
+            }),
+        }
+    }
+
+    fn lock(&self) -> MutexGuard<'_, WriterState> {
+        self.inner
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    fn enqueue(&self, kind: WriteJobKind, control: bool) -> io::Result<(u64, Arc<JobCompletion>)> {
+        let control = control || matches!(kind, WriteJobKind::Close);
+        let mut state = self.lock();
+        if state.aborted || state.closed {
+            return Err(io::Error::new(
+                io::ErrorKind::BrokenPipe,
+                "language server stdin writer closed",
+            ));
+        }
+        if state.shutting_down && !control {
+            return Err(io::Error::new(
+                io::ErrorKind::BrokenPipe,
+                "language server stdin writer is shutting down",
+            ));
+        }
+        let id = state.next_id;
+        state.next_id = state.next_id.wrapping_add(1);
+        let completion = Arc::new(JobCompletion::new());
+        state.jobs.push_back(WriteJob {
+            id,
+            kind,
+            control,
+            completion: completion.clone(),
+        });
+        self.inner.cond.notify_all();
+        Ok((id, completion))
+    }
+
+    fn cancel_queued(&self, id: u64) -> bool {
+        let mut state = self.lock();
+        if let Some(index) = state.jobs.iter().position(|job| job.id == id) {
+            state.jobs.remove(index);
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Discard queued ordinary frames and release a waiter for an ordinary
+    /// in-flight write, without preventing later ordinary writes. Used by the
+    /// manager when shutdown starts so commands queued ahead of `Shutdown` can
+    /// still finish if the writer is healthy, while a blocked write fails fast.
+    pub(crate) fn interrupt_pending(&self) {
+        let mut state = self.lock();
+        let mut kept = VecDeque::new();
+        while let Some(job) = state.jobs.pop_front() {
+            if job.control {
+                kept.push_back(job);
+            } else {
+                job.completion.complete(Err(io::Error::new(
+                    io::ErrorKind::BrokenPipe,
+                    "language server shutting down",
+                )));
+            }
+        }
+        state.jobs = kept;
+        let in_flight = state
+            .in_flight
+            .as_ref()
+            .filter(|in_flight| !in_flight.control)
+            .map(|in_flight| in_flight.completion.clone());
+        drop(state);
+        if let Some(completion) = in_flight {
+            completion.complete(Err(io::Error::new(
+                io::ErrorKind::BrokenPipe,
+                "language server shutting down",
+            )));
+        }
+        self.inner.cond.notify_all();
+    }
+
+    /// Drop every queued ordinary frame, keep pending control frames
+    /// (shutdown/exit/close), release waits for rejected frames, and reject
+    /// subsequent ordinary writes so the supervisor can finish shutdown without
+    /// waiting for a blocked pipe.
+    pub(crate) fn begin_shutdown(&self) {
+        let mut state = self.lock();
+        state.shutting_down = true;
+        let mut kept = VecDeque::new();
+        while let Some(job) = state.jobs.pop_front() {
+            if job.control {
+                kept.push_back(job);
+            } else {
+                job.completion.complete(Err(io::Error::new(
+                    io::ErrorKind::BrokenPipe,
+                    "language server shutting down",
+                )));
+            }
+        }
+        state.jobs = kept;
+        let in_flight = state
+            .in_flight
+            .as_ref()
+            .filter(|in_flight| !in_flight.control)
+            .map(|in_flight| in_flight.completion.clone());
+        drop(state);
+        if let Some(completion) = in_flight {
+            completion.complete(Err(io::Error::new(
+                io::ErrorKind::BrokenPipe,
+                "language server shutting down",
+            )));
+        }
+        self.inner.cond.notify_all();
+    }
+
+    /// Non-blocking abort: fail all queued and waiting writes and stop the
+    /// writer thread once its current blocking write returns.
+    pub(crate) fn abort(&self) {
+        let mut state = self.lock();
+        state.aborted = true;
+        state.shutting_down = true;
+        while let Some(job) = state.jobs.pop_front() {
+            job.completion.complete(Err(io::Error::new(
+                io::ErrorKind::BrokenPipe,
+                "language server stdin writer aborted",
+            )));
+        }
+        let in_flight = state.in_flight.take();
+        drop(state);
+        if let Some(in_flight) = in_flight {
+            in_flight.completion.complete(Err(io::Error::new(
+                io::ErrorKind::BrokenPipe,
+                "language server stdin writer aborted",
+            )));
+        }
+        self.inner.cond.notify_all();
+    }
+}
+
+fn next_job(control: &WriterControl) -> Option<WriteJob> {
+    let mut state = control.lock();
+    loop {
+        if state.aborted || state.closed {
+            return None;
+        }
+        if let Some(job) = state.jobs.pop_front() {
+            state.in_flight = Some(InFlight {
+                completion: job.completion.clone(),
+                control: job.control,
+            });
+            return Some(job);
+        }
+        state = control
+            .inner
+            .cond
+            .wait(state)
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+    }
+}
+
+fn finish_frame(control: &WriterControl, completion: &Arc<JobCompletion>, result: io::Result<()>) {
+    let failed = result.is_err();
+    let mut state = control.lock();
+    let is_current = state
+        .in_flight
+        .as_ref()
+        .is_some_and(|in_flight| Arc::ptr_eq(&in_flight.completion, completion));
+    if is_current {
+        state.in_flight = None;
+    }
+    if failed {
+        state.aborted = true;
+        while let Some(pending) = state.jobs.pop_front() {
+            pending.completion.complete(Err(io::Error::new(
+                io::ErrorKind::BrokenPipe,
+                "language server stdin writer failed",
+            )));
+        }
+    }
+    drop(state);
+    completion.complete(result);
+    control.inner.cond.notify_all();
+}
+
+fn finish_close(control: &WriterControl, completion: &Arc<JobCompletion>) {
+    let mut state = control.lock();
+    if state
+        .in_flight
+        .as_ref()
+        .is_some_and(|in_flight| Arc::ptr_eq(&in_flight.completion, completion))
+    {
+        state.in_flight = None;
+    }
+    state.closed = true;
+    while let Some(pending) = state.jobs.pop_front() {
+        pending.completion.complete(Err(io::Error::new(
+            io::ErrorKind::BrokenPipe,
+            "language server stdin writer closed",
+        )));
+    }
+    drop(state);
+    completion.complete(Ok(()));
+    control.inner.cond.notify_all();
 }
 
 impl TimedWriter {
-    pub(crate) fn new(mut writer: Box<dyn Write + Send>) -> io::Result<Self> {
-        let (jobs_tx, jobs_rx) = unbounded::<WriteJob>();
+    #[cfg(test)]
+    pub(crate) fn new(writer: Box<dyn Write + Send>) -> io::Result<Self> {
+        Self::new_with_control(writer, WriterControl::new())
+    }
+
+    pub(crate) fn new_with_control(
+        writer: Box<dyn Write + Send>,
+        control: WriterControl,
+    ) -> io::Result<Self> {
+        let thread_control = control.clone();
         let join = thread::Builder::new()
             .name("kurode-lsp-write".to_owned())
             .spawn(move || {
-                while let Ok(job) = jobs_rx.recv() {
-                    match job {
-                        WriteJob::Frame(frame, ack) => {
+                let mut writer = writer;
+                while let Some(job) = next_job(&thread_control) {
+                    let completion = job.completion.clone();
+                    match job.kind {
+                        WriteJobKind::Frame(frame) => {
                             let result = writer.write_all(&frame).and_then(|_| writer.flush());
                             let failed = result.is_err();
-                            let _ = ack.send(result);
+                            finish_frame(&thread_control, &completion, result);
                             if failed {
-                                break;
+                                return;
                             }
                         }
-                        WriteJob::Close(ack) => {
+                        WriteJobKind::Close => {
                             drop(writer);
-                            let _ = ack.send(());
-                            break;
+                            finish_close(&thread_control, &completion);
+                            return;
                         }
                     }
                 }
@@ -345,42 +648,64 @@ impl TimedWriter {
                 io::Error::other(format!("failed to spawn LSP writer thread: {error}"))
             })?;
         Ok(Self {
-            jobs: jobs_tx,
+            control,
             join: Some(join),
         })
     }
 
+    pub(crate) fn begin_shutdown(&self) {
+        self.control.begin_shutdown();
+    }
+
+    pub(crate) fn abort(&self) {
+        self.control.abort();
+    }
+
+    /// Write one framed value as an ordinary write.
+    ///
+    /// If the wait times out, a frame still sitting in the queue is removed so
+    /// it cannot be written later; a frame already handed to the writer thread
+    /// may still be in flight until the process exits. Shutdown discards any
+    /// remaining queued ordinary frames.
     pub(crate) fn write_value(&mut self, value: &Value, timeout: Duration) -> io::Result<()> {
+        self.write_encoded(value, timeout, false)
+    }
+
+    /// Write a shutdown/exit frame that is retained by `begin_shutdown`.
+    pub(crate) fn write_control_value(
+        &mut self,
+        value: &Value,
+        timeout: Duration,
+    ) -> io::Result<()> {
+        self.write_encoded(value, timeout, true)
+    }
+
+    fn write_encoded(&mut self, value: &Value, timeout: Duration, control: bool) -> io::Result<()> {
         let frame = encode_message(value)?;
-        let (ack_tx, ack_rx) = bounded::<io::Result<()>>(1);
-        self.jobs
-            .send(WriteJob::Frame(frame, ack_tx))
-            .map_err(|_| {
-                io::Error::new(
-                    io::ErrorKind::BrokenPipe,
-                    "language server stdin writer closed",
-                )
-            })?;
-        match ack_rx.recv_timeout(timeout) {
-            Ok(result) => result,
-            Err(RecvTimeoutError::Timeout) => Err(io::Error::new(
-                io::ErrorKind::TimedOut,
-                "language server stdin write timed out",
-            )),
-            Err(RecvTimeoutError::Disconnected) => Err(io::Error::new(
-                io::ErrorKind::BrokenPipe,
-                "language server stdin writer closed",
-            )),
+        let (id, completion) = self.control.enqueue(WriteJobKind::Frame(frame), control)?;
+        match completion.wait(timeout) {
+            Ok(()) => Ok(()),
+            Err(error) if error.kind() == io::ErrorKind::TimedOut => {
+                self.control.cancel_queued(id);
+                Err(error)
+            }
+            Err(error) => Err(error),
         }
     }
 
     pub(crate) fn close(&mut self, timeout: Duration) {
-        let (ack_tx, ack_rx) = bounded::<()>(1);
-        if self.jobs.send(WriteJob::Close(ack_tx)).is_ok() {
-            let _ = ack_rx.recv_timeout(timeout);
+        if let Ok((_id, completion)) = self.control.enqueue(WriteJobKind::Close, true) {
+            let _ = completion.wait(timeout);
         }
-        if let Some(join) = self.join.take()
-            && join.is_finished()
+        self.join_finished();
+    }
+
+    fn join_finished(&mut self) {
+        if self
+            .join
+            .as_ref()
+            .is_some_and(thread::JoinHandle::is_finished)
+            && let Some(join) = self.join.take()
         {
             let _ = join.join();
         }
@@ -389,13 +714,8 @@ impl TimedWriter {
 
 impl Drop for TimedWriter {
     fn drop(&mut self) {
-        let (ack_tx, _ack_rx) = bounded::<()>(1);
-        let _ = self.jobs.send(WriteJob::Close(ack_tx));
-        if let Some(join) = self.join.take()
-            && join.is_finished()
-        {
-            let _ = join.join();
-        }
+        self.control.abort();
+        self.join_finished();
     }
 }
 
@@ -779,19 +1099,155 @@ mod tests {
         writer.close(Duration::from_millis(200));
     }
 
+    #[test]
+    fn timed_writer_shutdown_discards_queued_frames_and_keeps_control() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        struct RecordingBlockingWriter {
+            entered: Arc<AtomicBool>,
+            release: Arc<AtomicBool>,
+            writes: Arc<Mutex<Vec<Vec<u8>>>>,
+        }
+
+        impl Write for RecordingBlockingWriter {
+            fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+                self.entered.store(true, Ordering::SeqCst);
+                while !self.release.load(Ordering::SeqCst) {
+                    thread::sleep(Duration::from_millis(5));
+                }
+                self.writes.lock().unwrap().push(buf.to_vec());
+                Ok(buf.len())
+            }
+
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+
+        let entered = Arc::new(AtomicBool::new(false));
+        let release = Arc::new(AtomicBool::new(false));
+        let writes = Arc::new(Mutex::new(Vec::new()));
+        let control = WriterControl::new();
+        let mut writer = TimedWriter::new_with_control(
+            Box::new(RecordingBlockingWriter {
+                entered: entered.clone(),
+                release: release.clone(),
+                writes: writes.clone(),
+            }),
+            control.clone(),
+        )
+        .unwrap();
+
+        let (_id, first) = control
+            .enqueue(WriteJobKind::Frame(b"first".to_vec()), false)
+            .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while !entered.load(Ordering::SeqCst) {
+            assert!(
+                Instant::now() < deadline,
+                "writer never started first frame"
+            );
+            thread::sleep(Duration::from_millis(5));
+        }
+        let (_id, ordinary) = control
+            .enqueue(WriteJobKind::Frame(b"ordinary".to_vec()), false)
+            .unwrap();
+        let (_id, another) = control
+            .enqueue(WriteJobKind::Frame(b"another".to_vec()), false)
+            .unwrap();
+        let (_id, control_frame) = control
+            .enqueue(WriteJobKind::Frame(b"control".to_vec()), true)
+            .unwrap();
+
+        control.begin_shutdown();
+        assert_eq!(
+            ordinary
+                .wait(Duration::from_millis(100))
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::BrokenPipe
+        );
+        assert_eq!(
+            another.wait(Duration::from_millis(100)).unwrap_err().kind(),
+            io::ErrorKind::BrokenPipe
+        );
+        assert_eq!(
+            first.wait(Duration::from_millis(100)).unwrap_err().kind(),
+            io::ErrorKind::BrokenPipe
+        );
+
+        release.store(true, Ordering::SeqCst);
+        control_frame
+            .wait(Duration::from_secs(2))
+            .expect("control frame must be retained by shutdown");
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while writes.lock().unwrap().len() < 2 {
+            assert!(Instant::now() < deadline, "control frame was not written");
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(
+            writes.lock().unwrap().as_slice(),
+            [b"first".to_vec(), b"control".to_vec()]
+        );
+        assert_eq!(
+            writer
+                .write_value(
+                    &serde_json::json!({"jsonrpc": "2.0", "method": "late"}),
+                    Duration::from_millis(50),
+                )
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::BrokenPipe
+        );
+        writer.close(Duration::from_millis(200));
+    }
+
     #[cfg(windows)]
     #[test]
     fn quotes_cmd_wrapper_program_and_arguments() {
-        assert_eq!(cmd_quote_argument("plain"), "plain");
-        assert_eq!(cmd_quote_argument("a b"), "\"a b\"");
-        assert_eq!(cmd_quote_argument("a&b"), "\"a&b\"");
-        assert_eq!(cmd_quote_argument(""), "\"\"");
-        assert_eq!(cmd_quote_argument("say \"hi\""), "\"say \\\"hi\\\"\"");
-        assert_eq!(cmd_quote_argument("a b\\"), "\"a b\\\\\"");
+        use std::collections::HashMap;
+
+        let env: HashMap<_, _> = cmd_env().into_iter().collect();
+        assert_eq!(env[CMD_ENV_SPACE], " ");
+        assert_eq!(env[CMD_ENV_TAB], "\t");
+        assert_eq!(env[CMD_ENV_LF], "\n");
+        assert_eq!(env[CMD_ENV_CR], "\r");
+        assert_eq!(env[CMD_ENV_QUOTE], "\"");
+        assert_eq!(env[CMD_ENV_PERCENT], "%");
+
         assert_eq!(
-            cmd_quote_program(r"C:\Program Files\demo.cmd"),
-            "\"C:\\Program Files\\demo.cmd\""
+            cmd_wrap_arg("plain"),
+            "%KURODE_LSP_CMD_QUOTE%plain%KURODE_LSP_CMD_QUOTE%"
         );
+        assert_eq!(
+            cmd_wrap_arg("a b"),
+            "%KURODE_LSP_CMD_QUOTE%a%KURODE_LSP_CMD_SPACE%b%KURODE_LSP_CMD_QUOTE%"
+        );
+        assert_eq!(
+            cmd_wrap_arg("a%PATH%b"),
+            "%KURODE_LSP_CMD_QUOTE%a%KURODE_LSP_CMD_PERCENT%PATH%KURODE_LSP_CMD_PERCENT%b%KURODE_LSP_CMD_QUOTE%"
+        );
+        assert_eq!(
+            cmd_wrap_arg("say \"hi\""),
+            "%KURODE_LSP_CMD_QUOTE%say%KURODE_LSP_CMD_SPACE%%KURODE_LSP_CMD_QUOTE%%KURODE_LSP_CMD_QUOTE%hi%KURODE_LSP_CMD_QUOTE%%KURODE_LSP_CMD_QUOTE%%KURODE_LSP_CMD_QUOTE%"
+        );
+        assert_eq!(
+            cmd_wrap_arg("a\tb\nc\rd"),
+            "%KURODE_LSP_CMD_QUOTE%a%KURODE_LSP_CMD_TAB%b%KURODE_LSP_CMD_LF%c%KURODE_LSP_CMD_CR%d%KURODE_LSP_CMD_QUOTE%"
+        );
+        for token in [
+            cmd_wrap_arg("plain"),
+            cmd_wrap_arg("a b"),
+            cmd_wrap_arg("a%PATH%b"),
+            cmd_wrap_arg("say \"hi\""),
+            cmd_wrap_arg("a\tb\nc\rd"),
+        ] {
+            assert!(!token.contains('"'), "literal quote in {token:?}");
+            assert!(
+                !token.chars().any(char::is_whitespace),
+                "whitespace in {token:?}"
+            );
+        }
     }
 
     #[cfg(windows)]
@@ -805,6 +1261,8 @@ mod tests {
             "a b".to_owned(),
             "x&y".to_owned(),
             "quote\"inside".to_owned(),
+            "a%PATH%b".to_owned(),
+            "one,two;three".to_owned(),
         ];
         let resolved = resolve_server_command(&script.to_string_lossy(), &args).unwrap();
         assert_eq!(
@@ -816,16 +1274,26 @@ mod tests {
                 .to_ascii_lowercase(),
             "cmd.exe"
         );
-        assert_eq!(resolved.args[0..3], ["/D", "/S", "/C"]);
+        assert_eq!(resolved.args[0..4], ["/D", "/S", "/C", "@"]);
         assert!(
             !resolved.args.iter().any(|arg| arg == "call"),
             "wrapper must avoid `call` double parsing"
         );
-        let expected_inner = format!(
-            "\"{}\" --flag \"a b\" \"x&y\" \"quote\\\"inside\"",
-            script.to_string_lossy()
-        );
-        assert_eq!(resolved.args[3], format!("\"{expected_inner}\""));
+        assert!(resolved.args[3..].iter().all(|arg| arg != "call"));
+        assert_eq!(resolved.args[4], cmd_wrap_arg(&script.to_string_lossy()));
+        for (index, arg) in args.iter().enumerate() {
+            assert_eq!(resolved.args[5 + index], cmd_wrap_arg(arg));
+            assert_ne!(resolved.args[5 + index], *arg);
+        }
+        assert_eq!(resolved.env, cmd_env());
+        assert_eq!(resolved.env.len(), 6);
+        for token in &resolved.args[4..] {
+            assert!(!token.contains('"'), "literal quote in {token:?}");
+            assert!(
+                !token.chars().any(char::is_whitespace),
+                "whitespace in {token:?}"
+            );
+        }
         assert_eq!(resolved.display_name, "fake shim");
     }
 
@@ -833,30 +1301,55 @@ mod tests {
     #[test]
     fn spawns_cmd_shim_with_quoted_arguments() {
         let temp = tempfile::tempdir().unwrap();
-        let script = temp.path().join("echo args.cmd");
+        let spaced = temp.path().join("dir with space");
+        std::fs::create_dir_all(&spaced).unwrap();
+        let script = spaced.join("echo args.cmd");
         std::fs::write(
             &script,
-            "@echo off\r\n> \"%~dp0out.txt\" echo \"%~1\" \"%~2\"\r\n",
+            "@echo off\r\necho \"%~1\"\r\necho \"%~2\"\r\necho \"%~3\"\r\n",
         )
         .unwrap();
-        let args = vec!["hello world".to_owned(), "x&y".to_owned()];
+        let args = vec![
+            "a & b %PATH%".to_owned(),
+            "say \"hi\"".to_owned(),
+            "one,two;three=four&five|six".to_owned(),
+        ];
         let resolved = resolve_server_command(&script.to_string_lossy(), &args).unwrap();
-        let mut transport = spawn_process(&resolved, temp.path()).unwrap();
-        let out = temp.path().join("out.txt");
-        let deadline = Instant::now() + Duration::from_secs(5);
-        loop {
-            let ready = std::fs::read_to_string(&out)
-                .map(|content| !content.trim().is_empty())
-                .unwrap_or(false);
-            if ready {
-                break;
+        let err = resolve_server_command("kurode-missing-cmd-xyz", &[]);
+        assert!(err.is_none());
+        assert!(resolve_server_command("cmd", &[]).unwrap().env.is_empty());
+        let ServerTransport {
+            writer,
+            reader,
+            mut guard,
+        } = spawn_process(&resolved, temp.path()).unwrap();
+        drop(writer);
+        let (output_tx, output_rx) = bounded::<Vec<u8>>(1);
+        thread::spawn(move || {
+            let mut reader = reader;
+            let mut bytes = Vec::new();
+            let _ = reader.read_to_end(&mut bytes);
+            let _ = output_tx.send(bytes);
+        });
+        let output = match output_rx.recv_timeout(Duration::from_secs(10)) {
+            Ok(bytes) => String::from_utf8_lossy(&bytes).into_owned(),
+            Err(error) => {
+                guard.terminate(Duration::from_millis(200));
+                panic!("cmd shim produced no output: {error}");
             }
-            assert!(Instant::now() < deadline, "cmd shim did not write output");
-            thread::sleep(Duration::from_millis(20));
-        }
-        let content = std::fs::read_to_string(&out).unwrap();
-        assert!(content.contains("hello world"), "{content}");
-        assert!(content.contains("x&y"), "{content}");
-        transport.guard.terminate(Duration::from_millis(200));
+        };
+        guard.terminate(Duration::from_millis(200));
+        assert!(
+            output.contains("a & b %PATH%"),
+            "percent/metachar arg corrupted: {output:?}"
+        );
+        assert!(
+            output.contains("say \"\"hi\"\""),
+            "quoted arg corrupted: {output:?}"
+        );
+        assert!(
+            output.contains("one,two;three=four&five|six"),
+            "delimiter arg corrupted: {output:?}"
+        );
     }
 }

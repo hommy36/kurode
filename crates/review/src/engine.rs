@@ -202,14 +202,25 @@ impl ReviewEngine {
     /// [`compute_git_status`] on a background worker and apply it via
     /// [`ReviewEngine::apply_git_status`].
     pub fn refresh_paths(&mut self, paths: &[PathBuf]) -> Vec<FileReview> {
-        self.refresh_paths_local(paths)
+        self.refresh_paths_local_report(paths).0
     }
 
     /// Refresh file diffs for `paths` without running the repository-wide Git
     /// status scan. Callers on the UI thread follow up with [`compute_git_status`]
     /// on a background worker and apply it via [`ReviewEngine::apply_git_status`].
     pub fn refresh_paths_local(&mut self, paths: &[PathBuf]) -> Vec<FileReview> {
+        self.refresh_paths_local_report(paths).0
+    }
+
+    /// Like [`ReviewEngine::refresh_paths_local`], but also returns non-NotFound
+    /// read errors (for example transient I/O failures or invalid UTF-8) while
+    /// preserving the previous baseline and cached file snapshot for those paths.
+    pub fn refresh_paths_local_report(
+        &mut self,
+        paths: &[PathBuf],
+    ) -> (Vec<FileReview>, Vec<ReviewError>) {
         let mut keys = BTreeSet::new();
+        let mut errors = Vec::new();
         for path in paths {
             let key = self.key_for(path);
             match fs::symlink_metadata(&key) {
@@ -230,11 +241,24 @@ impl ReviewEngine {
                 && !self.closed.contains(&key)
                 && let Some(git) = self.git.as_ref()
                 && let Some(head_content) = git.head_file_content(&key)
-                && let Ok((disk_text, _)) = read_normalized_file(&key)
-                && disk_text != head_content
             {
-                self.baseline.set(key.clone(), head_content);
-                keys.insert(key);
+                match read_normalized_file(&key) {
+                    Ok((disk_text, _)) => {
+                        if disk_text != head_content {
+                            self.baseline.set(key.clone(), head_content);
+                            keys.insert(key);
+                        } else {
+                            self.files.remove(&key);
+                        }
+                    }
+                    Err(error) => {
+                        if read_error_is_not_found(&error) {
+                            self.remove_tracked_tree(&key);
+                        } else {
+                            record_error(&mut errors, error);
+                        }
+                    }
+                }
             } else {
                 self.files.remove(&key);
             }
@@ -249,11 +273,13 @@ impl ReviewEngine {
                 Err(error) => {
                     if read_error_is_not_found(&error) {
                         self.remove_tracked_tree(&key);
+                    } else {
+                        record_error(&mut errors, error);
                     }
                 }
             }
         }
-        results
+        (results, errors)
     }
 
     fn remove_tracked_tree(&mut self, key: &Path) {
@@ -588,6 +614,12 @@ fn read_normalized_file(path: &Path) -> Result<(String, LineEnding), ReviewError
         path: path.to_path_buf(),
     })?;
     Ok(normalize_newlines(&raw))
+}
+
+fn record_error(errors: &mut Vec<ReviewError>, error: ReviewError) {
+    if !errors.contains(&error) {
+        errors.push(error);
+    }
 }
 
 fn read_error_is_not_found(error: &ReviewError) -> bool {
@@ -1216,5 +1248,121 @@ mod tests {
         assert!(refreshed.is_empty());
         assert!(interactive.file_review(&path).is_none());
         assert!(!interactive.baseline().contains(&normalize_key(&path)));
+    }
+
+    #[test]
+    fn refresh_paths_local_report_matches_compat_wrappers_and_reports_no_errors_normally() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        let path = root.join("normal.txt");
+        fs::write(&path, "base\n").unwrap();
+        let mut review = engine(root, ReviewMode::Interactive, BaselineStrategy::OnOpen);
+        review.ensure_baseline(&path).unwrap();
+
+        fs::write(&path, "changed\n").unwrap();
+        let (reported, errors) = review.refresh_paths_local_report(std::slice::from_ref(&path));
+        assert!(errors.is_empty());
+        assert_eq!(reported.len(), 1);
+        assert_eq!(reported[0].hunks.len(), 1);
+
+        let local = review.refresh_paths_local(std::slice::from_ref(&path));
+        assert_eq!(local, reported);
+        let legacy = review.refresh_paths(std::slice::from_ref(&path));
+        assert_eq!(legacy, reported);
+    }
+
+    #[test]
+    fn refresh_paths_local_report_returns_temporary_errors_and_preserves_snapshot() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        let path = root.join("invalid.txt");
+        fs::write(&path, "base\n").unwrap();
+        let mut review = engine(root, ReviewMode::Passive, BaselineStrategy::OnOpen);
+        review.ensure_baseline(&path).unwrap();
+
+        fs::write(&path, "changed\n").unwrap();
+        review.refresh_paths(std::slice::from_ref(&path));
+        assert_eq!(review.hunks(&path).unwrap().len(), 1);
+
+        fs::write(&path, [0xff, 0xfe, 0xfc]).unwrap();
+        let (refreshed, errors) = review.refresh_paths_local_report(std::slice::from_ref(&path));
+        assert!(refreshed.is_empty());
+        assert_eq!(
+            errors,
+            vec![ReviewError::InvalidUtf8 {
+                path: normalize_key(&path)
+            }]
+        );
+        assert_eq!(
+            review.baseline().get(&normalize_key(&path)).unwrap(),
+            "base\n"
+        );
+        assert_eq!(review.hunks(&path).unwrap().len(), 1);
+        assert!(review.file_review(&path).is_some());
+
+        // Repeated reports deduplicate identical errors for the same path.
+        let (_, repeated) = review.refresh_paths_local_report(std::slice::from_ref(&path));
+        assert_eq!(repeated, errors);
+
+        fs::write(&path, "recovered\n").unwrap();
+        let (refreshed, errors) = review.refresh_paths_local_report(std::slice::from_ref(&path));
+        assert!(errors.is_empty());
+        assert_eq!(refreshed.len(), 1);
+        assert_eq!(
+            review.baseline().get(&normalize_key(&path)).unwrap(),
+            "base\n"
+        );
+    }
+
+    #[test]
+    fn refresh_paths_local_report_ignores_deleted_files_and_directories() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        let file = root.join("gone.txt");
+        let directory = root.join("dir");
+        let nested = directory.join("nested.txt");
+        fs::create_dir_all(&directory).unwrap();
+        fs::write(&file, "a\n").unwrap();
+        fs::write(&nested, "b\n").unwrap();
+        let mut review = engine(root, ReviewMode::Passive, BaselineStrategy::OnOpen);
+        review.ensure_baseline(&file).unwrap();
+        review.ensure_baseline(&nested).unwrap();
+
+        fs::remove_file(&file).unwrap();
+        let (refreshed, errors) = review.refresh_paths_local_report(std::slice::from_ref(&file));
+        assert!(refreshed.is_empty());
+        assert!(errors.is_empty());
+        assert!(review.file_review(&file).is_none());
+        assert!(!review.baseline().contains(&normalize_key(&file)));
+
+        fs::remove_dir_all(&directory).unwrap();
+        let (refreshed, errors) =
+            review.refresh_paths_local_report(std::slice::from_ref(&directory));
+        assert!(refreshed.is_empty());
+        assert!(errors.is_empty());
+        assert!(review.file_review(&nested).is_none());
+        assert!(!review.baseline().contains(&normalize_key(&nested)));
+        assert!(review.pending_files().is_empty());
+    }
+
+    #[test]
+    fn refresh_paths_local_report_collects_passive_seeding_read_errors() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        init_repo_with_file(root, "tracked.rs", "orig\n");
+        let path = root.join("tracked.rs");
+        fs::write(&path, [0xff, 0xfe, 0xfc]).unwrap();
+
+        let mut review = engine(root, ReviewMode::Passive, BaselineStrategy::OnAiActive);
+        let (refreshed, errors) = review.refresh_paths_local_report(std::slice::from_ref(&path));
+        assert!(refreshed.is_empty());
+        assert_eq!(
+            errors,
+            vec![ReviewError::InvalidUtf8 {
+                path: normalize_key(&path)
+            }]
+        );
+        assert!(!review.baseline().contains(&normalize_key(&path)));
+        assert!(review.file_review(&path).is_none());
     }
 }

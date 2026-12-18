@@ -12,14 +12,16 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use crossbeam_channel::{Receiver as CrossReceiver, Sender as CrossSender, unbounded};
+use crossbeam_channel::{
+    Receiver as CrossReceiver, RecvTimeoutError, Sender as CrossSender, unbounded,
+};
 use kurode_config::{LanguageConfig, LanguagesConfig};
 use serde_json::{Value, json};
 use tokio::sync::mpsc::UnboundedSender;
 
 use crate::protocol::{notification, read_message, request};
 use crate::transport::{
-    MockHandler, ResolvedServerCommand, ServerGuard, ServerTransport, TimedWriter,
+    MockHandler, ResolvedServerCommand, ServerGuard, ServerTransport, TimedWriter, WriterControl,
     resolve_server_command, spawn_mock, spawn_process,
 };
 use crate::types::{
@@ -121,6 +123,7 @@ struct ServerEntry {
     server: String,
     state: LspServerState,
     tx: Option<CrossSender<ServerCommand>>,
+    writer: WriterControl,
     instance: u64,
 }
 
@@ -219,6 +222,8 @@ pub struct LspManager {
     request_servers: HashMap<RequestId, ServerKey>,
     instance_gates: HashMap<ServerKey, Arc<AtomicU64>>,
     request_timeout: Duration,
+    #[cfg(test)]
+    test_transports: HashMap<String, Arc<dyn Fn() -> ServerTransport + Send + Sync>>,
 }
 
 impl LspManager {
@@ -239,6 +244,8 @@ impl LspManager {
             request_servers: HashMap::new(),
             instance_gates: HashMap::new(),
             request_timeout: REQUEST_TIMEOUT,
+            #[cfg(test)]
+            test_transports: HashMap::new(),
         }
     }
 
@@ -257,6 +264,16 @@ impl LspManager {
     /// Intended for tests; uses the real framing and supervisor pipeline.
     pub fn register_mock_server(&mut self, cmd: &str, handler: MockHandler) {
         self.mocks.insert(cmd.trim().to_ascii_lowercase(), handler);
+    }
+
+    #[cfg(test)]
+    fn register_test_transport(
+        &mut self,
+        cmd: &str,
+        factory: Arc<dyn Fn() -> ServerTransport + Send + Sync>,
+    ) {
+        self.test_transports
+            .insert(cmd.trim().to_ascii_lowercase(), factory);
     }
 
     /// Start tracking a newly opened document and lazily start its server.
@@ -577,11 +594,15 @@ impl LspManager {
     /// Gracefully shut down every running server (`shutdown` + `exit`) and
     /// wait up to `timeout` for workers to acknowledge before force-killing.
     pub fn shutdown_blocking(&mut self, timeout: Duration) {
+        let started = Instant::now();
         let mut pending_acks = Vec::new();
         for (key, entry) in self.servers.iter_mut() {
             if let Some(gate) = self.instance_gates.get(key) {
                 gate.store(0, Ordering::SeqCst);
             }
+            // Discard queued ordinary frames and release a waiting write so
+            // the supervisor can observe `Shutdown` within the budget.
+            entry.writer.interrupt_pending();
             if let Some(tx) = entry.tx.take() {
                 let (ack_tx, ack_rx) = crossbeam_channel::bounded(1);
                 if tx
@@ -591,27 +612,45 @@ impl LspManager {
                     })
                     .is_ok()
                 {
-                    pending_acks.push(ack_rx);
+                    pending_acks.push((entry.writer.clone(), ack_rx));
                 }
             }
             entry.state = LspServerState::Offline;
         }
-        // `perform_shutdown` bounds its shutdown write/response wait/exit write
-        // by the grace period, then adds writer close (50ms) and guard
-        // termination (up to 300ms). The supervisor acknowledges only after the
-        // process guard has terminated, so cover that worst case before
-        // returning and detaching the supervisor thread.
-        let deadline = Instant::now()
-            + timeout
-            + Duration::from_millis(50)
-            + Duration::from_millis(300)
-            + Duration::from_millis(350);
-        for ack_rx in pending_acks {
-            let remaining = deadline.saturating_duration_since(Instant::now());
+        // `perform_shutdown` keeps its shutdown/exit writes and process
+        // termination within `grace`; leave only scheduling/teardown slack.
+        let ack_deadline = started + timeout + Duration::from_millis(100);
+        let mut unanswered = Vec::new();
+        for (writer, ack_rx) in pending_acks {
+            let remaining = ack_deadline.saturating_duration_since(Instant::now());
             if remaining.is_zero() {
-                break;
+                writer.abort();
+                unanswered.push((writer, ack_rx));
+                continue;
             }
-            let _ = ack_rx.recv_timeout(remaining);
+            match ack_rx.recv_timeout(remaining) {
+                Ok(()) | Err(RecvTimeoutError::Disconnected) => {}
+                Err(RecvTimeoutError::Timeout) => {
+                    // Force any still-blocked write to fail, then give the
+                    // supervisor a short window to kill the process tree.
+                    writer.abort();
+                    unanswered.push((writer, ack_rx));
+                }
+            }
+        }
+        if !unanswered.is_empty() {
+            let abort_deadline = Instant::now() + Duration::from_millis(150);
+            for (writer, ack_rx) in unanswered {
+                let remaining = abort_deadline.saturating_duration_since(Instant::now());
+                if remaining.is_zero()
+                    || matches!(
+                        ack_rx.recv_timeout(remaining),
+                        Err(RecvTimeoutError::Timeout)
+                    )
+                {
+                    writer.abort();
+                }
+            }
         }
     }
 
@@ -653,16 +692,19 @@ impl LspManager {
         if let Some(gate) = self.instance_gates.get(&server_key) {
             gate.store(0, Ordering::SeqCst);
         }
-        if let Some(mut old_entry) = self.servers.remove(&server_key)
-            && let Some(tx) = old_entry.tx.take()
-        {
-            // Do not block the UI thread waiting for the old supervisor's
-            // shutdown handshake: its instance gate is already invalidated, and
-            // the old supervisor exits asynchronously in the background.
-            let _ = tx.send(ServerCommand::Shutdown {
-                ack: None,
-                grace: Duration::from_millis(250),
-            });
+        if let Some(mut old_entry) = self.servers.remove(&server_key) {
+            // Drop queued frames and release any waiting write first so the
+            // old supervisor can process shutdown promptly in the background.
+            old_entry.writer.interrupt_pending();
+            if let Some(tx) = old_entry.tx.take() {
+                // Do not block the UI thread waiting for the old supervisor's
+                // shutdown handshake: its instance gate is already invalidated,
+                // and the old supervisor exits asynchronously in the background.
+                let _ = tx.send(ServerCommand::Shutdown {
+                    ack: None,
+                    grace: Duration::from_millis(250),
+                });
+            }
         }
         self.documents.retain(|_, doc| doc.server_key != server_key);
 
@@ -750,6 +792,18 @@ impl LspManager {
                 launch = Some((display_name(&candidate.cmd), LaunchSpec::Mock(handler)));
                 break;
             }
+            #[cfg(test)]
+            if let Some(factory) = self
+                .test_transports
+                .get(&candidate.cmd.trim().to_ascii_lowercase())
+                .cloned()
+            {
+                launch = Some((
+                    display_name(&candidate.cmd),
+                    LaunchSpec::TestTransport(factory),
+                ));
+                break;
+            }
             if let Some(resolved) = resolve_server_command(&candidate.cmd, &candidate.args) {
                 launch = Some((display_name(&candidate.cmd), LaunchSpec::Process(resolved)));
                 break;
@@ -766,6 +820,7 @@ impl LspManager {
                     server: server.clone(),
                     state: LspServerState::Offline,
                     tx: None,
+                    writer: WriterControl::new(),
                     instance,
                 },
             );
@@ -786,6 +841,7 @@ impl LspManager {
             .or_insert_with(|| Arc::new(AtomicU64::new(0)))
             .clone();
         gate.store(instance, Ordering::SeqCst);
+        let writer_control = WriterControl::new();
         let (cmd_tx, cmd_rx) = unbounded::<ServerCommand>();
         self.servers.insert(
             key.clone(),
@@ -794,6 +850,7 @@ impl LspManager {
                 server: server.clone(),
                 state: LspServerState::Starting,
                 tx: Some(cmd_tx),
+                writer: writer_control.clone(),
                 instance,
             },
         );
@@ -807,6 +864,7 @@ impl LspManager {
             instance,
             gate,
             request_timeout: self.request_timeout,
+            writer_control,
         };
         thread::spawn(move || run_supervisor(config));
         Some(key)
@@ -875,6 +933,7 @@ struct SupervisorConfig {
     instance: u64,
     gate: Arc<AtomicU64>,
     request_timeout: Duration,
+    writer_control: WriterControl,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -971,19 +1030,20 @@ fn run_supervisor(config: SupervisorConfig) {
         guard.terminate(Duration::from_millis(100));
         return;
     }
-    let mut writer: Option<TimedWriter> = match TimedWriter::new(writer) {
-        Ok(writer) => Some(writer),
-        Err(error) => {
-            send_state(
-                &config.events,
-                &config,
-                LspServerState::Offline,
-                Some(format!("failed to start LSP writer: {error}")),
-            );
-            guard.terminate(Duration::from_millis(100));
-            return;
-        }
-    };
+    let mut writer: Option<TimedWriter> =
+        match TimedWriter::new_with_control(writer, config.writer_control.clone()) {
+            Ok(writer) => Some(writer),
+            Err(error) => {
+                send_state(
+                    &config.events,
+                    &config,
+                    LspServerState::Offline,
+                    Some(format!("failed to start LSP writer: {error}")),
+                );
+                guard.terminate(Duration::from_millis(100));
+                return;
+            }
+        };
 
     let root_uri = path_to_file_uri(&config.root);
     let root_name = config
@@ -1785,7 +1845,7 @@ fn respond_to_server_request(
         }),
     };
     let _ = config;
-    writer.write_value(&response, write_timeout)
+    writer.write_control_value(&response, write_timeout)
 }
 
 fn perform_shutdown(
@@ -1798,25 +1858,38 @@ fn perform_shutdown(
 ) {
     let deadline = Instant::now() + grace;
     let remaining = || deadline.saturating_duration_since(Instant::now());
+    if let Some(w) = writer.as_ref() {
+        w.begin_shutdown();
+    }
+
+    let mut force_terminate = false;
     let mut shutdown_sent = false;
     if let Some(w) = writer.as_mut() {
         let timeout = remaining().min(WRITE_TIMEOUT);
-        if !timeout.is_zero() {
-            shutdown_sent = w
-                .write_value(
-                    &request(SHUTDOWN_REQUEST_ID, "shutdown", Value::Null),
-                    timeout,
-                )
-                .is_ok();
+        if timeout.is_zero() {
+            force_terminate = true;
+        } else {
+            match w.write_control_value(
+                &request(SHUTDOWN_REQUEST_ID, "shutdown", Value::Null),
+                timeout,
+            ) {
+                Ok(()) => shutdown_sent = true,
+                Err(_) => force_terminate = true,
+            }
         }
     }
-    if shutdown_sent {
+
+    if shutdown_sent && !force_terminate {
+        // Reserve the tail of the grace period for the `exit` notification so
+        // an unresponsive server still sees it inside the overall deadline.
+        let reserve = (grace / 4).min(Duration::from_millis(50)).min(remaining());
+        let response_deadline = Instant::now() + remaining().saturating_sub(reserve);
         loop {
-            let remaining_grace = remaining();
-            if remaining_grace.is_zero() {
+            let wait = response_deadline.saturating_duration_since(Instant::now());
+            if wait.is_zero() {
                 break;
             }
-            match incoming.recv_timeout(remaining_grace) {
+            match incoming.recv_timeout(wait) {
                 Ok(value) => {
                     if value.get("method").is_none()
                         && value.get("id").and_then(Value::as_u64) == Some(SHUTDOWN_REQUEST_ID)
@@ -1824,7 +1897,9 @@ fn perform_shutdown(
                         break;
                     }
                     if let Some(w) = writer.as_mut() {
-                        let write_timeout = remaining().min(WRITE_TIMEOUT);
+                        let write_timeout = response_deadline
+                            .saturating_duration_since(Instant::now())
+                            .min(WRITE_TIMEOUT);
                         if write_timeout.is_zero()
                             || handle_incoming(&value, config, w, pending, write_timeout).is_err()
                         {
@@ -1832,23 +1907,39 @@ fn perform_shutdown(
                         }
                     }
                 }
-                Err(_) => break,
+                Err(RecvTimeoutError::Timeout) | Err(RecvTimeoutError::Disconnected) => break,
             }
         }
     }
-    if let Some(w) = writer.as_mut() {
-        let remaining_grace = remaining().min(WRITE_TIMEOUT);
-        let timeout = if remaining_grace.is_zero() {
-            Duration::from_millis(50)
-        } else {
-            remaining_grace
-        };
-        let _ = w.write_value(&notification("exit", Value::Null), timeout);
+
+    if !force_terminate && let Some(w) = writer.as_mut() {
+        let timeout = remaining().min(WRITE_TIMEOUT);
+        if timeout.is_zero()
+            || w.write_control_value(&notification("exit", Value::Null), timeout)
+                .is_err()
+        {
+            force_terminate = true;
+        }
     }
-    // Closing stdin signals EOF to the server before any forced kill. The
-    // guard is terminated even when writing `shutdown`/`exit` failed.
-    close_writer(writer);
-    guard.terminate(Duration::from_millis(300).min(grace.max(Duration::from_millis(50))));
+
+    if force_terminate {
+        // Kill first so the child's end of stdin closes and unblocks any
+        // writer-thread write; never spend extra budget on close/exit waits.
+        if let Some(w) = writer.as_ref() {
+            w.abort();
+        }
+        guard.terminate(Duration::ZERO);
+        if let Some(w) = writer.take() {
+            w.abort();
+        }
+    } else {
+        if let Some(mut w) = writer.take() {
+            let close_timeout = remaining().min(Duration::from_millis(50));
+            w.close(close_timeout);
+        }
+        let terminate_grace = remaining().min(Duration::from_millis(300));
+        guard.terminate(terminate_grace);
+    }
     fail_pending_requests(pending, config, "language server shut down");
     send_state(&config.events, config, LspServerState::Offline, None);
 }
@@ -3632,6 +3723,7 @@ name = \"demo\"
             instance: 1,
             gate,
             request_timeout: Duration::from_secs(2),
+            writer_control: WriterControl::new(),
         }
     }
 
@@ -4077,5 +4169,243 @@ name = \"demo\"
             thread::sleep(Duration::from_millis(10));
         }
         manager.shutdown_blocking(Duration::from_millis(500));
+    }
+
+    #[test]
+    fn perform_shutdown_force_terminates_when_shutdown_write_times_out() {
+        struct NeverWritingWriter {
+            entered: Arc<AtomicBool>,
+            release: Arc<AtomicBool>,
+        }
+
+        impl std::io::Write for NeverWritingWriter {
+            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+                self.entered.store(true, Ordering::SeqCst);
+                while !self.release.load(Ordering::SeqCst) {
+                    thread::sleep(Duration::from_millis(5));
+                }
+                Ok(buf.len())
+            }
+
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().to_path_buf();
+        let entered = Arc::new(AtomicBool::new(false));
+        let release = Arc::new(AtomicBool::new(false));
+        let writer = TimedWriter::new(Box::new(NeverWritingWriter {
+            entered: entered.clone(),
+            release: release.clone(),
+        }))
+        .unwrap();
+        let (_in_tx, in_rx) = unbounded::<Value>();
+        let terminated = Arc::new(AtomicBool::new(false));
+        let mut guard = RecordingGuard {
+            terminated: terminated.clone(),
+        };
+        let mut pending = HashMap::new();
+        pending.insert(
+            11,
+            PendingRequest {
+                method: PendingMethod::Hover,
+                sent_at: Instant::now(),
+            },
+        );
+        let (events_tx, mut events_rx) = unbounded_channel();
+        let gate = Arc::new(AtomicU64::new(1));
+        let (_cmd_tx, cmd_rx) = unbounded::<ServerCommand>();
+        let config = supervisor_test_config(
+            root,
+            LaunchSpec::Mock(Arc::new(|_| {})),
+            events_tx,
+            gate,
+            cmd_rx,
+        );
+        let started = Instant::now();
+        perform_shutdown(
+            &mut Some(writer),
+            &in_rx,
+            &mut guard,
+            &mut pending,
+            Duration::from_millis(80),
+            &config,
+        );
+        let elapsed = started.elapsed();
+        assert!(
+            terminated.load(Ordering::SeqCst),
+            "guard must terminate immediately when shutdown write times out"
+        );
+        assert!(
+            elapsed < Duration::from_millis(500),
+            "shutdown write timeout must not add extra close/exit waits: {elapsed:?}"
+        );
+        assert!(pending.is_empty());
+        release.store(true, Ordering::SeqCst);
+        wait_event(&mut events_rx, |event| {
+            matches!(
+                event,
+                LspEvent::RequestError { request_id, .. } if *request_id == 11
+            )
+        });
+        wait_event(&mut events_rx, |event| {
+            matches!(
+                event,
+                LspEvent::ServerState {
+                    state: LspServerState::Offline,
+                    ..
+                }
+            )
+        });
+    }
+
+    #[test]
+    fn shutdown_blocking_bounds_unresponsive_writer_and_terminates_guard() {
+        struct BlockAfterWriter {
+            inner: Box<dyn std::io::Write + Send>,
+            pass_frames: usize,
+            calls: Arc<AtomicUsize>,
+            entered: Arc<AtomicBool>,
+            release: Arc<AtomicBool>,
+            terminated: Arc<AtomicBool>,
+        }
+
+        impl std::io::Write for BlockAfterWriter {
+            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+                let call = self.calls.fetch_add(1, Ordering::SeqCst) + 1;
+                if call > self.pass_frames {
+                    self.entered.store(true, Ordering::SeqCst);
+                    while !self.release.load(Ordering::SeqCst)
+                        && !self.terminated.load(Ordering::SeqCst)
+                    {
+                        thread::sleep(Duration::from_millis(5));
+                    }
+                    if self.terminated.load(Ordering::SeqCst)
+                        && !self.release.load(Ordering::SeqCst)
+                    {
+                        return Err(std::io::Error::new(
+                            std::io::ErrorKind::BrokenPipe,
+                            "simulated process termination closed stdin",
+                        ));
+                    }
+                }
+                self.inner.write(buf)
+            }
+
+            fn flush(&mut self) -> std::io::Result<()> {
+                self.inner.flush()
+            }
+        }
+
+        struct RecordingServerGuard {
+            inner: Box<dyn ServerGuard>,
+            terminated: Arc<AtomicBool>,
+        }
+
+        impl ServerGuard for RecordingServerGuard {
+            fn terminate(&mut self, grace: Duration) {
+                self.terminated.store(true, Ordering::SeqCst);
+                self.inner.terminate(grace);
+            }
+        }
+
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().to_path_buf();
+        std::fs::write(root.join("Cargo.toml"), "[package]\nname = \"demo\"\n").unwrap();
+        std::fs::create_dir_all(root.join("src")).unwrap();
+        let file = root.join("src/main.rs");
+        std::fs::write(&file, "fn main() {}\n").unwrap();
+
+        let calls = Arc::new(AtomicUsize::new(0));
+        let entered = Arc::new(AtomicBool::new(false));
+        let release = Arc::new(AtomicBool::new(false));
+        let terminated = Arc::new(AtomicBool::new(false));
+        let factory: Arc<dyn Fn() -> ServerTransport + Send + Sync> = {
+            let calls = calls.clone();
+            let entered = entered.clone();
+            let release = release.clone();
+            let terminated = terminated.clone();
+            Arc::new(move || {
+                let handler: MockHandler = Arc::new(|conn: crate::transport::MockServerConn| {
+                    while let Some(message) = conn.recv() {
+                        let method = message
+                            .get("method")
+                            .and_then(Value::as_str)
+                            .unwrap_or_default();
+                        let id = message.get("id").cloned();
+                        match method {
+                            "initialize" => {
+                                if let Some(id) = id {
+                                    conn.send(response(id, json!({"capabilities": {}})));
+                                }
+                            }
+                            "exit" => return,
+                            _ => {}
+                        }
+                    }
+                });
+                let mut transport = spawn_mock(handler);
+                transport.writer = Box::new(BlockAfterWriter {
+                    inner: transport.writer,
+                    pass_frames: 2,
+                    calls: calls.clone(),
+                    entered: entered.clone(),
+                    release: release.clone(),
+                    terminated: terminated.clone(),
+                });
+                transport.guard = Box::new(RecordingServerGuard {
+                    inner: transport.guard,
+                    terminated: terminated.clone(),
+                });
+                transport
+            })
+        };
+
+        let (events_tx, mut events_rx) = unbounded_channel();
+        let mut manager = LspManager::new(root.clone(), rust_mock_languages(), events_tx);
+        manager.register_test_transport("mock-lsp", factory);
+        manager.document_opened(&file, "fn main() {}\n");
+        wait_event(&mut events_rx, |event| {
+            matches!(
+                event,
+                LspEvent::ServerState {
+                    state: LspServerState::Ready,
+                    ..
+                }
+            )
+        });
+        for index in 0..4 {
+            manager.document_changed(
+                &file,
+                &format!("fn main() {{ let _value_{index} = {index}; }}\n"),
+            );
+        }
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while !entered.load(Ordering::SeqCst) {
+            assert!(
+                Instant::now() < deadline,
+                "supervisor never blocked on the unread stdin write"
+            );
+            thread::sleep(Duration::from_millis(5));
+        }
+
+        let started = Instant::now();
+        manager.shutdown_blocking(Duration::from_millis(300));
+        let elapsed = started.elapsed();
+        assert!(
+            elapsed < Duration::from_millis(900),
+            "shutdown_blocking exceeded its deadline budget: {elapsed:?}"
+        );
+        let deadline = Instant::now() + Duration::from_secs(1);
+        while !terminated.load(Ordering::SeqCst) {
+            assert!(
+                Instant::now() < deadline,
+                "supervisor guard was not terminated"
+            );
+            thread::sleep(Duration::from_millis(10));
+        }
+        release.store(true, Ordering::SeqCst);
     }
 }

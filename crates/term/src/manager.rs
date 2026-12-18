@@ -95,6 +95,16 @@ impl TerminalManager {
         session.resize(cols, rows)
     }
 
+    pub fn set_cell_size(
+        &mut self,
+        id: SessionId,
+        cell_width: u16,
+        cell_height: u16,
+    ) -> Result<(), TermError> {
+        let session = self.session(id).ok_or(TermError::NotFound(id))?;
+        session.set_cell_size(cell_width, cell_height)
+    }
+
     pub fn snapshot(&self, id: SessionId) -> Option<Arc<TerminalSnapshot>> {
         self.session(id).map(TerminalSession::snapshot)
     }
@@ -179,6 +189,10 @@ mod tests {
         ));
         assert!(matches!(
             manager.resize(99, 80, 24),
+            Err(TermError::NotFound(99))
+        ));
+        assert!(matches!(
+            manager.set_cell_size(99, 8, 16),
             Err(TermError::NotFound(99))
         ));
         assert!(!manager.close(99));

@@ -35,6 +35,8 @@ pub struct SpawnOptions {
     pub cwd: PathBuf,
     pub cols: u16,
     pub rows: u16,
+    pub cell_width: u16,
+    pub cell_height: u16,
     pub scrollback: usize,
     pub palette: TermPalette,
 }
@@ -73,6 +75,8 @@ const MIN_COLS: u16 = 2;
 const MIN_ROWS: u16 = 1;
 const MAX_COLS: u16 = 1_000;
 const MAX_ROWS: u16 = 500;
+const MIN_CELL_SIZE: u16 = 1;
+const MAX_CELL_SIZE: u16 = 64;
 
 const PTY_WRITE_QUEUE_CAPACITY: usize = 64;
 const PTY_WRITE_QUEUE_MAX_BYTES: usize = 512 * 1024;
@@ -83,6 +87,200 @@ fn validate_dimensions(cols: u16, rows: u16) -> Result<(), TermError> {
         return Err(TermError::InvalidDimensions { cols, rows });
     }
     Ok(())
+}
+
+fn validate_cell_size(cell_width: u16, cell_height: u16) -> Result<(), TermError> {
+    if !(MIN_CELL_SIZE..=MAX_CELL_SIZE).contains(&cell_width)
+        || !(MIN_CELL_SIZE..=MAX_CELL_SIZE).contains(&cell_height)
+    {
+        return Err(TermError::InvalidCellSize {
+            cell_width,
+            cell_height,
+        });
+    }
+    Ok(())
+}
+
+fn pixel_size(cols: u16, rows: u16, cell_width: u16, cell_height: u16) -> (u16, u16) {
+    let width = (cols as u32)
+        .saturating_mul(cell_width as u32)
+        .min(u16::MAX as u32) as u16;
+    let height = (rows as u32)
+        .saturating_mul(cell_height as u32)
+        .min(u16::MAX as u32) as u16;
+    (width, height)
+}
+
+fn pack_cell_size(cell_width: u16, cell_height: u16) -> u32 {
+    pack_size(cell_height, cell_width)
+}
+
+fn unpack_cell_size(packed: u32) -> (u16, u16) {
+    let (cell_height, cell_width) = unpack_size(packed);
+    (cell_width, cell_height)
+}
+
+#[derive(Debug, Default)]
+struct OscSegmentScanner {
+    state: OscScanState,
+}
+
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+enum OscScanState {
+    #[default]
+    Ground,
+    Escape,
+    EscapeIntermediate,
+    Csi,
+    Osc,
+    DcsEntry,
+    DcsPassthrough,
+    SosPmApcString,
+}
+
+impl OscSegmentScanner {
+    /// Record segment end offsets at the end of each completed OSC sequence and
+    /// at the end of `bytes`. Splitting at OSC boundaries lets the reader flush
+    /// color-query responses while the VT parser still holds the colors that
+    /// were active when the query was parsed.
+    fn segment_ends(&mut self, bytes: &[u8], ends: &mut Vec<usize>) {
+        ends.clear();
+        if bytes.is_empty() {
+            return;
+        }
+        for (index, &byte) in bytes.iter().enumerate() {
+            let ended_osc = self.advance(byte);
+            let is_last = index + 1 == bytes.len();
+            if ended_osc || is_last {
+                ends.push(index + 1);
+            }
+        }
+    }
+
+    fn advance(&mut self, byte: u8) -> bool {
+        match self.state {
+            OscScanState::Ground => {
+                if byte == 0x1b {
+                    self.state = OscScanState::Escape;
+                }
+                false
+            }
+            OscScanState::Escape => match byte {
+                b'[' => {
+                    self.state = OscScanState::Csi;
+                    false
+                }
+                b']' => {
+                    self.state = OscScanState::Osc;
+                    false
+                }
+                b'P' => {
+                    self.state = OscScanState::DcsEntry;
+                    false
+                }
+                b'X' | b'^' | b'_' => {
+                    self.state = OscScanState::SosPmApcString;
+                    false
+                }
+                0x1b => false,
+                0x18 | 0x1a => {
+                    self.state = OscScanState::Ground;
+                    false
+                }
+                0x20..=0x2f => {
+                    self.state = OscScanState::EscapeIntermediate;
+                    false
+                }
+                0x30..=0x7e => {
+                    self.state = OscScanState::Ground;
+                    false
+                }
+                _ => false,
+            },
+            OscScanState::EscapeIntermediate => match byte {
+                0x30..=0x7e => {
+                    self.state = OscScanState::Ground;
+                    false
+                }
+                0x1b => {
+                    self.state = OscScanState::Escape;
+                    false
+                }
+                0x18 | 0x1a => {
+                    self.state = OscScanState::Ground;
+                    false
+                }
+                _ => false,
+            },
+            OscScanState::Csi => match byte {
+                0x40..=0x7e => {
+                    self.state = OscScanState::Ground;
+                    false
+                }
+                0x1b => {
+                    self.state = OscScanState::Escape;
+                    false
+                }
+                0x18 | 0x1a => {
+                    self.state = OscScanState::Ground;
+                    false
+                }
+                _ => false,
+            },
+            OscScanState::Osc => match byte {
+                0x07 | 0x18 | 0x1a => {
+                    self.state = OscScanState::Ground;
+                    true
+                }
+                0x1b => {
+                    self.state = OscScanState::Escape;
+                    true
+                }
+                _ => false,
+            },
+            OscScanState::DcsEntry => match byte {
+                0x40..=0x7e => {
+                    self.state = OscScanState::DcsPassthrough;
+                    false
+                }
+                0x1b => {
+                    self.state = OscScanState::Escape;
+                    false
+                }
+                0x18 | 0x1a => {
+                    self.state = OscScanState::Ground;
+                    false
+                }
+                _ => false,
+            },
+            OscScanState::DcsPassthrough => match byte {
+                0x9c => {
+                    self.state = OscScanState::Ground;
+                    false
+                }
+                0x1b => {
+                    self.state = OscScanState::Escape;
+                    false
+                }
+                0x18 | 0x1a => {
+                    self.state = OscScanState::Ground;
+                    false
+                }
+                _ => false,
+            },
+            OscScanState::SosPmApcString => match byte {
+                0x1b => {
+                    self.state = OscScanState::Escape;
+                    false
+                }
+                0x18 | 0x1a => {
+                    self.state = OscScanState::Ground;
+                    false
+                }
+                _ => false,
+            },
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -215,6 +413,7 @@ struct TerminalListener {
     clipboard: Arc<Mutex<String>>,
     pending: Arc<AtomicBool>,
     size: Arc<AtomicU32>,
+    cell_size: Arc<AtomicU32>,
     title: Arc<Mutex<Option<String>>>,
     activity: Arc<Mutex<ActivityTracker>>,
     deferred: Arc<Mutex<Vec<DeferredResponse>>>,
@@ -295,6 +494,10 @@ impl TerminalListener {
         let (rows, cols) = unpack_size(self.size.load(Ordering::Acquire));
         (cols, rows)
     }
+
+    fn current_cell_size(&self) -> (u16, u16) {
+        unpack_cell_size(self.cell_size.load(Ordering::Acquire))
+    }
 }
 
 impl EventListener for TerminalListener {
@@ -334,11 +537,12 @@ impl EventListener for TerminalListener {
             }
             AlacrittyEvent::TextAreaSizeRequest(formatter) => {
                 let (cols, rows) = self.current_size();
+                let (cell_width, cell_height) = self.current_cell_size();
                 let window = WindowSize {
                     num_lines: rows.max(1),
                     num_cols: cols.max(2),
-                    cell_width: 8,
-                    cell_height: 16,
+                    cell_width,
+                    cell_height,
                 };
                 self.defer_text(formatter(window));
             }
@@ -364,8 +568,51 @@ struct SharedSession {
     state: Mutex<SessionState>,
     pending: Arc<AtomicBool>,
     size: Arc<AtomicU32>,
+    cell_size: Arc<AtomicU32>,
     title: Arc<Mutex<Option<String>>>,
     clipboard: Arc<Mutex<String>>,
+}
+
+impl SharedSession {
+    fn set_cell_size(&self, cell_width: u16, cell_height: u16) -> Result<(), TermError> {
+        validate_cell_size(cell_width, cell_height)?;
+        self.cell_size
+            .store(pack_cell_size(cell_width, cell_height), Ordering::Release);
+        Ok(())
+    }
+}
+
+/// Advance the VT parser over one chunk, splitting at OSC boundaries so each
+/// color query is flushed before any later color update in the same chunk.
+fn advance_chunk(
+    shared: &SharedSession,
+    listener: &TerminalListener,
+    osc_scanner: &mut OscSegmentScanner,
+    bytes: &[u8],
+    segment_ends: &mut Vec<usize>,
+) -> (u16, u16) {
+    osc_scanner.segment_ends(bytes, segment_ends);
+    let mut start = 0;
+    let mut size = listener.current_size();
+    for &end in segment_ends.iter() {
+        let segment = &bytes[start..end];
+        start = end;
+        let (cols, rows) = {
+            let mut state = lock_unpoisoned(&shared.state);
+            let SessionState {
+                parser,
+                term,
+                snapshot,
+                ..
+            } = &mut *state;
+            parser.advance(term, segment);
+            *snapshot = None;
+            (state.cols, state.rows)
+        };
+        size = (cols, rows);
+        listener.flush_deferred(shared);
+    }
+    size
 }
 
 /// Resize the VT grid and its atomic size mirror while holding the state lock,
@@ -418,19 +665,23 @@ impl TerminalSession {
         events: UnboundedSender<TerminalEvent>,
     ) -> Result<Self, TermError> {
         validate_dimensions(options.cols, options.rows)?;
+        validate_cell_size(options.cell_width, options.cell_height)?;
         let cols = options.cols;
         let rows = options.rows;
+        let cell_width = options.cell_width;
+        let cell_height = options.cell_height;
         if !options.cwd.is_dir() {
             return Err(TermError::InvalidWorkingDirectory(options.cwd));
         }
 
+        let (pixel_width, pixel_height) = pixel_size(cols, rows, cell_width, cell_height);
         let pty_system = native_pty_system();
         let pair = pty_system
             .openpty(PtySize {
                 rows,
                 cols,
-                pixel_width: 0,
-                pixel_height: 0,
+                pixel_width,
+                pixel_height,
             })
             .map_err(|error| TermError::OpenPty(error.to_string()))?;
         let master = pair.master;
@@ -505,6 +756,7 @@ impl TerminalSession {
 
         let pending = Arc::new(AtomicBool::new(false));
         let size = Arc::new(AtomicU32::new(pack_size(rows, cols)));
+        let cell_size = Arc::new(AtomicU32::new(pack_cell_size(cell_width, cell_height)));
         let title = Arc::new(Mutex::new(None));
         let clipboard = Arc::new(Mutex::new(String::new()));
         let palette = Arc::new(Mutex::new(options.palette.clone()));
@@ -519,6 +771,7 @@ impl TerminalSession {
             clipboard: clipboard.clone(),
             pending: pending.clone(),
             size: size.clone(),
+            cell_size: cell_size.clone(),
             title: title.clone(),
             activity: activity.clone(),
             deferred,
@@ -550,6 +803,7 @@ impl TerminalSession {
             }),
             pending,
             size,
+            cell_size,
             title,
             clipboard,
         });
@@ -562,6 +816,8 @@ impl TerminalSession {
                 let mut buffer = [0_u8; 16 * 1024];
                 let mut scanner = OscNotificationScanner::new();
                 let mut size_query_scanner = CsiSizeQueryScanner::new();
+                let mut osc_scanner = OscSegmentScanner::default();
+                let mut segment_ends = Vec::new();
                 loop {
                     match reader_handle.read(&mut buffer) {
                         Ok(0) => break,
@@ -575,18 +831,13 @@ impl TerminalSession {
                                 });
                             }
                             let size_queries = size_query_scanner.feed(chunk);
-                            let (cols, rows) = {
-                                let mut state = lock_unpoisoned(&reader_shared.state);
-                                let SessionState {
-                                    parser,
-                                    term,
-                                    snapshot,
-                                    ..
-                                } = &mut *state;
-                                parser.advance(term, chunk);
-                                *snapshot = None;
-                                (state.cols, state.rows)
-                            };
+                            let (cols, rows) = advance_chunk(
+                                &reader_shared,
+                                &reader_listener,
+                                &mut osc_scanner,
+                                chunk,
+                                &mut segment_ends,
+                            );
                             reader_listener.defer_size_queries(size_queries, cols, rows);
                             reader_listener.flush_deferred(&reader_shared);
                             reader_listener.notify_activity();
@@ -646,6 +897,29 @@ impl TerminalSession {
     pub fn current_size(&self) -> (u16, u16) {
         let state = lock_unpoisoned(&self.shared.state);
         (state.cols, state.rows)
+    }
+
+    pub fn cell_size(&self) -> (u16, u16) {
+        unpack_cell_size(self.shared.cell_size.load(Ordering::Acquire))
+    }
+
+    /// Update the cell pixel size used for `CSI 14 t` / text-area pixel queries
+    /// and PTY pixel dimensions.
+    pub fn set_cell_size(&self, cell_width: u16, cell_height: u16) -> Result<(), TermError> {
+        validate_cell_size(cell_width, cell_height)?;
+        if let Some(master) = self.master.as_ref() {
+            let (cols, rows) = self.current_size();
+            let (pixel_width, pixel_height) = pixel_size(cols, rows, cell_width, cell_height);
+            master
+                .resize(PtySize {
+                    rows,
+                    cols,
+                    pixel_width,
+                    pixel_height,
+                })
+                .map_err(|error| TermError::Io(error.to_string()))?;
+        }
+        self.shared.set_cell_size(cell_width, cell_height)
     }
 
     pub fn is_exited(&self) -> bool {
@@ -738,12 +1012,14 @@ impl TerminalSession {
             .master
             .as_ref()
             .ok_or_else(|| TermError::Io("PTY master is already closed".to_owned()))?;
+        let (cell_width, cell_height) = self.cell_size();
+        let (pixel_width, pixel_height) = pixel_size(cols, rows, cell_width, cell_height);
         master
             .resize(PtySize {
                 rows,
                 cols,
-                pixel_width: 0,
-                pixel_height: 0,
+                pixel_width,
+                pixel_height,
             })
             .map_err(|error| TermError::Io(error.to_string()))?;
         apply_resize(&self.shared, cols, rows);
@@ -945,15 +1221,28 @@ mod tests {
         events: mpsc::UnboundedReceiver<TerminalEvent>,
         clipboard: Arc<Mutex<String>>,
         size_scanner: CsiSizeQueryScanner,
+        osc_scanner: OscSegmentScanner,
+        segment_ends: Vec<usize>,
     }
 
     fn listener_harness(cols: u16, rows: u16, osc52: Osc52) -> ListenerHarness {
+        listener_harness_with_cell(cols, rows, 8, 16, osc52)
+    }
+
+    fn listener_harness_with_cell(
+        cols: u16,
+        rows: u16,
+        cell_width: u16,
+        cell_height: u16,
+        osc52: Osc52,
+    ) -> ListenerHarness {
         let writer = RecordingWriter::default();
         let queue = Arc::new(PtyWriteQueue::new(64, 64 * 1024));
         let palette = Arc::new(Mutex::new(TermPalette::default()));
         let clipboard = Arc::new(Mutex::new(String::new()));
         let pending = Arc::new(AtomicBool::new(false));
         let size = Arc::new(AtomicU32::new(pack_size(rows, cols)));
+        let cell_size = Arc::new(AtomicU32::new(pack_cell_size(cell_width, cell_height)));
         let title = Arc::new(Mutex::new(None));
         let activity = Arc::new(Mutex::new(ActivityTracker::default()));
         let deferred = Arc::new(Mutex::new(Vec::new()));
@@ -966,6 +1255,7 @@ mod tests {
             clipboard: clipboard.clone(),
             pending: pending.clone(),
             size: size.clone(),
+            cell_size: cell_size.clone(),
             title: title.clone(),
             activity: activity.clone(),
             deferred,
@@ -992,6 +1282,7 @@ mod tests {
             }),
             pending,
             size,
+            cell_size,
             title,
             clipboard: clipboard.clone(),
         });
@@ -1003,6 +1294,8 @@ mod tests {
             events: rx,
             clipboard,
             size_scanner: CsiSizeQueryScanner::new(),
+            osc_scanner: OscSegmentScanner::default(),
+            segment_ends: Vec::new(),
         }
     }
 
@@ -1015,18 +1308,13 @@ mod tests {
 
         fn feed(&mut self, bytes: &[u8]) {
             let size_queries = self.size_scanner.feed(bytes);
-            let (cols, rows) = {
-                let mut state = lock_unpoisoned(&self.shared.state);
-                let SessionState {
-                    parser,
-                    term,
-                    snapshot,
-                    ..
-                } = &mut *state;
-                parser.advance(term, bytes);
-                *snapshot = None;
-                (state.cols, state.rows)
-            };
+            let (cols, rows) = advance_chunk(
+                &self.shared,
+                &self.listener,
+                &mut self.osc_scanner,
+                bytes,
+                &mut self.segment_ends,
+            );
             self.listener.defer_size_queries(size_queries, cols, rows);
             self.listener.flush_deferred(&self.shared);
             self.drain_writer();
@@ -1034,6 +1322,14 @@ mod tests {
 
         fn resize(&mut self, cols: u16, rows: u16) {
             apply_resize(&self.shared, cols, rows);
+        }
+
+        fn set_cell_size(&self, cell_width: u16, cell_height: u16) -> Result<(), TermError> {
+            self.shared.set_cell_size(cell_width, cell_height)
+        }
+
+        fn cell_size(&self) -> (u16, u16) {
+            self.listener.current_cell_size()
         }
     }
 
@@ -1050,6 +1346,40 @@ mod tests {
         harness.feed(b"\x1b[1");
         harness.feed(b"9t");
         assert_eq!(harness.writer.take(), "\x1b[9;24;80t");
+    }
+
+    #[test]
+    fn text_area_size_query_uses_configured_cell_size_and_updates() {
+        let mut harness = listener_harness_with_cell(80, 24, 10, 20, Osc52::OnlyCopy);
+        harness.feed(b"\x1b[14t");
+        assert_eq!(harness.writer.take(), "\x1b[4;480;800t");
+        harness.set_cell_size(12, 24).unwrap();
+        harness.feed(b"\x1b[14t");
+        assert_eq!(harness.writer.take(), "\x1b[4;576;960t");
+        assert_eq!(harness.cell_size(), (12, 24));
+        assert!(matches!(
+            harness.set_cell_size(0, 24),
+            Err(TermError::InvalidCellSize {
+                cell_width: 0,
+                cell_height: 24
+            })
+        ));
+        assert!(matches!(
+            harness.set_cell_size(12, 0),
+            Err(TermError::InvalidCellSize {
+                cell_width: 12,
+                cell_height: 0
+            })
+        ));
+        assert!(matches!(
+            harness.set_cell_size(65, 24),
+            Err(TermError::InvalidCellSize {
+                cell_width: 65,
+                cell_height: 24
+            })
+        ));
+        harness.set_cell_size(64, 64).unwrap();
+        assert_eq!(harness.cell_size(), (64, 64));
     }
 
     #[test]
@@ -1135,6 +1465,8 @@ mod tests {
             cwd: temp.path().to_path_buf(),
             cols: 1_001,
             rows: 10,
+            cell_width: 8,
+            cell_height: 16,
             scrollback: 100,
             palette: TermPalette::default(),
         };
@@ -1150,10 +1482,41 @@ mod tests {
         tall.cols = 80;
         tall.rows = 501;
         assert!(matches!(
-            TerminalSession::spawn(2, tall, tx),
+            TerminalSession::spawn(2, tall, tx.clone()),
             Err(TermError::InvalidDimensions {
                 cols: 80,
                 rows: 501
+            })
+        ));
+        let mut bad_cell = SpawnOptions {
+            name: "bad cell".to_owned(),
+            icon: "".to_owned(),
+            command: ResolvedCommand {
+                program: PathBuf::from("anything"),
+                args: Vec::new(),
+            },
+            cwd: temp.path().to_path_buf(),
+            cols: 80,
+            rows: 24,
+            cell_width: 0,
+            cell_height: 16,
+            scrollback: 100,
+            palette: TermPalette::default(),
+        };
+        assert!(matches!(
+            TerminalSession::spawn(3, bad_cell.clone(), tx.clone()),
+            Err(TermError::InvalidCellSize {
+                cell_width: 0,
+                cell_height: 16
+            })
+        ));
+        bad_cell.cell_width = 8;
+        bad_cell.cell_height = 65;
+        assert!(matches!(
+            TerminalSession::spawn(4, bad_cell, tx),
+            Err(TermError::InvalidCellSize {
+                cell_width: 8,
+                cell_height: 65
             })
         ));
     }
@@ -1296,6 +1659,100 @@ mod tests {
     }
 
     #[test]
+    fn color_query_responses_use_query_time_colors_within_one_chunk() {
+        let mut harness = listener_harness(80, 24, Osc52::OnlyCopy);
+        harness.feed(
+            b"\x1b]11;?\x07\x1b]11;rgb:aa/bb/cc\x07\x1b]11;?\x07\
+              \x1b]11;rgb:01/02/03\x07\x1b]11;?\x07",
+        );
+        assert_eq!(
+            harness.writer.take(),
+            concat!(
+                "\x1b]11;rgb:1a1a/1b1b/2626\x07",
+                "\x1b]11;rgb:aaaa/bbbb/cccc\x07",
+                "\x1b]11;rgb:0101/0202/0303\x07",
+            )
+        );
+    }
+
+    #[test]
+    fn dynamic_color_queries_snapshot_each_step_including_cursor() {
+        let mut harness = listener_harness(80, 24, Osc52::OnlyCopy);
+        harness.feed(
+            b"\x1b]10;?\x07\x1b]10;rgb:11/22/33\x07\x1b]10;?\x07\
+              \x1b]12;?\x07\x1b]12;rgb:44/55/66\x07\x1b]12;?\x07",
+        );
+        assert_eq!(
+            harness.writer.take(),
+            concat!(
+                "\x1b]10;rgb:c0c0/caca/f5f5\x07",
+                "\x1b]10;rgb:1111/2222/3333\x07",
+                "\x1b]12;rgb:c0c0/caca/f5f5\x07",
+                "\x1b]12;rgb:4444/5555/6666\x07",
+            )
+        );
+    }
+
+    #[test]
+    fn osc_color_resets_restore_configured_palette_at_query_time() {
+        let mut harness = listener_harness(80, 24, Osc52::OnlyCopy);
+        harness.feed(b"\x1b]10;rgb:11/22/33\x07\x1b]10;?\x07\x1b]110\x07\x1b]10;?\x07");
+        assert_eq!(
+            harness.writer.take(),
+            concat!(
+                "\x1b]10;rgb:1111/2222/3333\x07",
+                "\x1b]10;rgb:c0c0/caca/f5f5\x07",
+            )
+        );
+        harness.feed(b"\x1b]11;rgb:aa/bb/cc\x07\x1b]11;?\x07\x1b]111\x07\x1b]11;?\x07");
+        assert_eq!(
+            harness.writer.take(),
+            concat!(
+                "\x1b]11;rgb:aaaa/bbbb/cccc\x07",
+                "\x1b]11;rgb:1a1a/1b1b/2626\x07",
+            )
+        );
+        harness.feed(b"\x1b]12;rgb:01/02/03\x07\x1b]12;?\x07\x1b]112\x07\x1b]12;?\x07");
+        assert_eq!(
+            harness.writer.take(),
+            concat!(
+                "\x1b]12;rgb:0101/0202/0303\x07",
+                "\x1b]12;rgb:c0c0/caca/f5f5\x07",
+            )
+        );
+    }
+
+    #[test]
+    fn indexed_osc4_set_query_and_104_reset_snapshot_per_sequence() {
+        let mut harness = listener_harness(80, 24, Osc52::OnlyCopy);
+        harness.feed(
+            b"\x1b]4;2;?\x07\x1b]4;2;rgb:10/20/30\x07\x1b]4;2;?\x07\
+              \x1b]104;2\x07\x1b]4;2;?\x07",
+        );
+        assert_eq!(
+            harness.writer.take(),
+            concat!(
+                "\x1b]4;2;rgb:9e9e/cece/6a6a\x07",
+                "\x1b]4;2;rgb:1010/2020/3030\x07",
+                "\x1b]4;2;rgb:9e9e/cece/6a6a\x07",
+            )
+        );
+        harness.feed(b"\x1b]4;1;rgb:11/22/33\x07\x1b]104\x07\x1b]4;1;?\x07");
+        assert_eq!(harness.writer.take(), "\x1b]4;1;rgb:f7f7/7676/8e8e\x07");
+    }
+
+    #[test]
+    fn color_query_split_across_chunks_keeps_colors_at_query_time() {
+        let mut harness = listener_harness(80, 24, Osc52::OnlyCopy);
+        harness.feed(b"\x1b]11;?");
+        assert_eq!(harness.writer.take(), "");
+        harness.feed(b"\x07\x1b]11;rgb:aa/bb/cc\x07");
+        assert_eq!(harness.writer.take(), "\x1b]11;rgb:1a1a/1b1b/2626\x07");
+        harness.feed(b"\x1b]11;?\x07");
+        assert_eq!(harness.writer.take(), "\x1b]11;rgb:aaaa/bbbb/cccc\x07");
+    }
+
+    #[test]
     fn osc52_copy_is_surfaced_and_reads_follow_term_policy() {
         let mut harness = listener_harness(80, 24, Osc52::OnlyCopy);
         *lock_unpoisoned(&harness.clipboard) = "secret".to_owned();
@@ -1348,6 +1805,8 @@ mod tests {
                 cwd: temp.path().to_path_buf(),
                 cols: 80,
                 rows: 20,
+                cell_width: 8,
+                cell_height: 16,
                 scrollback: 500,
                 palette: TermPalette::default(),
             },
@@ -1358,6 +1817,16 @@ mod tests {
         assert_eq!(session.id(), 7);
         assert_eq!(session.name(), "Test Shell");
         assert_eq!(session.current_size(), (80, 20));
+        assert_eq!(session.cell_size(), (8, 16));
+        assert!(matches!(
+            session.set_cell_size(0, 16),
+            Err(TermError::InvalidCellSize {
+                cell_width: 0,
+                cell_height: 16
+            })
+        ));
+        session.set_cell_size(10, 20).unwrap();
+        assert_eq!(session.cell_size(), (10, 20));
 
         let started = Instant::now();
         let deadline = started + Duration::from_secs(20);
@@ -1466,6 +1935,8 @@ mod tests {
                 cwd: temp.path().to_path_buf(),
                 cols: 80,
                 rows: 20,
+                cell_width: 8,
+                cell_height: 16,
                 scrollback: 200,
                 palette: TermPalette::default(),
             },
@@ -1543,6 +2014,8 @@ mod tests {
                 cwd: temp.path().to_path_buf(),
                 cols: 120,
                 rows: 30,
+                cell_width: 8,
+                cell_height: 16,
                 scrollback: 200,
                 palette: TermPalette::default(),
             },
@@ -1625,6 +2098,8 @@ mod tests {
                 cwd: temp.path().to_path_buf(),
                 cols: 80,
                 rows: 20,
+                cell_width: 8,
+                cell_height: 16,
                 scrollback: 100,
                 palette: TermPalette::default(),
             },
@@ -1684,6 +2159,8 @@ mod tests {
             cwd: std::env::temp_dir(),
             cols: 1,
             rows: 10,
+            cell_width: 8,
+            cell_height: 16,
             scrollback: 100,
             palette: TermPalette::default(),
         };
@@ -1727,6 +2204,8 @@ mod tests {
                 cwd: temp.path().to_path_buf(),
                 cols: 40,
                 rows: 8,
+                cell_width: 8,
+                cell_height: 16,
                 scrollback: 100,
                 palette: TermPalette::default(),
             },
@@ -1820,6 +2299,8 @@ mod tests {
                 cwd: temp.path().to_path_buf(),
                 cols: 100,
                 rows: 20,
+                cell_width: 8,
+                cell_height: 16,
                 scrollback: 100,
                 palette: TermPalette::default(),
             },

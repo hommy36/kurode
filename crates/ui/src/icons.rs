@@ -149,9 +149,16 @@ pub fn topbar_ai_icon(style: IconStyle) -> &'static str {
     }
 }
 
+pub fn topbar_ai_restore_icon(style: IconStyle) -> &'static str {
+    match style {
+        IconStyle::NerdFont => "󰚩 AI+",
+        IconStyle::Ascii => "AI+",
+    }
+}
+
 pub fn topbar_panel_icon(style: IconStyle) -> &'static str {
     match style {
-        IconStyle::NerdFont => "▄",
+        IconStyle::NerdFont => "▤",
         IconStyle::Ascii => "PB",
     }
 }

@@ -558,8 +558,16 @@ fn split_dock(rect: Rect, layout: &mut Layout) {
         return;
     }
     if rect.height >= 2 {
-        layout.dock_tabs = Rect::new(rect.x, rect.y, rect.width, 1);
-        layout.dock_content = Rect::new(rect.x, rect.y + 1, rect.width, rect.height - 1);
+        // The first row belongs to Kurode's dock chrome; the second row hosts
+        // CLI session tabs. Very small docks keep the single-row fallback.
+        let chrome_height = if rect.height >= 5 { 2 } else { 1 };
+        layout.dock_tabs = Rect::new(rect.x, rect.y, rect.width, chrome_height);
+        layout.dock_content = Rect::new(
+            rect.x,
+            rect.y + chrome_height,
+            rect.width,
+            rect.height - chrome_height,
+        );
     } else {
         layout.dock_tabs = Rect::new(rect.x, rect.y, rect.width, 0);
         layout.dock_content = rect;
@@ -650,8 +658,11 @@ mod tests {
         let dock = layout.ai_dock.unwrap();
         assert_eq!(dock.width, 39);
         assert_eq!(dock.x + dock.width, layout.body.right());
-        assert_eq!(layout.dock_tabs.height, 1);
-        assert_eq!(layout.dock_content.height, dock.height - 1);
+        assert_eq!(layout.dock_tabs.height, 2);
+        assert_eq!(
+            layout.dock_content.height,
+            dock.height - layout.dock_tabs.height
+        );
         assert_eq!(layout.dock_separator.unwrap().x + 1, dock.x);
 
         let editor = layout.editor;
@@ -979,5 +990,21 @@ mod tests {
             "expected ~50%, got {}",
             s.ai_dock_size_percent
         );
+    }
+    #[test]
+    fn dock_chrome_rows_adapt_to_small_heights() {
+        for (height, expected_chrome) in [(1u16, 0u16), (2, 1), (3, 1), (4, 1), (5, 2), (8, 2)] {
+            let mut layout = Layout::empty(Rect::new(0, 0, 40, height));
+            split_dock(Rect::new(0, 0, 40, height), &mut layout);
+            assert_eq!(
+                layout.dock_tabs.height, expected_chrome,
+                "chrome rows at dock height {height}"
+            );
+            assert_eq!(
+                layout.dock_tabs.height + layout.dock_content.height,
+                height,
+                "content rows at dock height {height}"
+            );
+        }
     }
 }

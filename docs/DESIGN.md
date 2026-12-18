@@ -86,7 +86,7 @@ flowchart TD
 ### 3.1 VSCode 经典三栏槽位 + 右侧一等公民 AI CLI 区
 
 ```text
-| ◆ Kurode  File Edit Selection View Go Terminal Help   ← →  ⌕ Search files (Ctrl+P)   ◫  ▄  ◧  󰚩 AI           |
+| ◆ Kurode  File Edit Selection View Go Terminal Help   ← →  ⌕ Search files (Ctrl+P)   ◫  ▤  ◧  󰚩 AI           |
 +--+----------------------+--------------------------------------------+---------------------------------------+
 |  | EXPLORER          << | main.rs x | review.rs ● | diff: core.rs   | [Claude ●] [Codex ○] [Agy] [Kimi] [+]  |
 |[]| v src/               |--------------------------------------------+---------------------------------------+
@@ -111,12 +111,12 @@ flowchart TD
 ```
 
 **布局特性：**
-- **顶部菜单栏（VSCode 风格）**：最顶部 1 行顶栏，左侧 `◆ Kurode` 品牌与 `File / Edit / Selection / View / Go / Terminal / Help` 下拉菜单（支持鼠标点击与方向键/Enter/Esc 导航）；中间提供后退/前进与搜索框（点击打开 Quick Open）；右侧布局按钮可一键切换分屏、底部面板（`▄`）、侧边栏（`◧`）与 AI Dock（`󰚩 AI`）。窄终端下顶栏会响应式隐藏搜索框和部分菜单项，优先保留右侧布局按钮。AI Dock 最大化时顶栏仍保留，收起后也可通过顶栏 `AI` 按钮随时恢复。
+- **顶部菜单栏（VSCode 风格）**：最顶部 1 行顶栏，左侧 `◆ Kurode` 品牌与 `File / Edit / Selection / View / Go / Terminal / Help` 下拉菜单（支持鼠标点击与方向键/Enter/Esc 导航）；中间提供后退/前进与搜索框（点击打开 Quick Open）；右侧布局按钮可一键切换分屏、底部面板（`▤`）、侧边栏（`◧`）与 AI Dock（`󰚩 AI`）。窄终端下顶栏会响应式隐藏搜索框和部分菜单项，优先保留右侧布局按钮。AI Dock 最大化时顶栏仍保留；收起时按钮显示 `AI+`，可直接恢复停靠区。
 - **左侧活动栏 + 侧边栏**：活动栏提供 Explorer 折叠/展开按钮与底部 Theme Picker 入口；侧边栏为 Explorer 文件树（带 Git 状态着色与待审标记），`Ctrl+B` 一键折叠/展开。全局搜索为覆盖式浮层（`Ctrl+Shift+F` / `Alt+Shift+F`）。
-- **底部面板（VSCode 风格）**：`Ctrl+J` 或顶栏 `▄` 按钮展开/收起，位于工作区底部（Activity Bar 右侧），内置 `Problems` / `Output` / `Terminal` 三个可点击标签页：Problems 展示 LSP 诊断（`Alt+E` 直达），Output 与 Terminal 预留给后续构建/工具输出与集成终端（当前显示占位说明）。
+- **底部面板（VSCode 风格）**：`Ctrl+J` 或顶栏 `▤` 按钮展开/收起，位于工作区底部（Activity Bar 右侧），内置 `Problems` / `Output` / `Terminal` 三个可点击标签页：Problems 展示 LSP 诊断（`Alt+E` 直达），Output 与 Terminal 预留给后续构建/工具输出与集成终端（当前显示占位说明）。
 - **中间多标签代码/Diff 区**：支持右侧分屏（`Ctrl+\`，等价 `View: Split Editor Right`）与上下分屏（命令面板 `View: Split Editor Down`）、未保存圆点标记、行号槽 Git 变更竖条（`▎` 新增/修改/删除）与行内 LSP 报错标记。
-- **右侧 AI CLI 停靠区**：固定停靠右侧（`ai_dock_position` 已移除，旧配置中的该键会被忽略；`Ctrl+J` 仅控制底部面板），原生多 PTY 标签页，支持收起/展开（`Ctrl+Shift+B`、顶栏 `AI` 按钮或 Dock 标题栏 `→`；收起仅隐藏布局、PTY 会话保持运行，焦点回到编辑器）以及单窗格临时全屏最大化（`Ctrl+Shift+M`），用于专注阅读长输出。
-- **欢迎页**：无打开标签时展示大号像素风 `KURODE` 双色块状 Logo、副标题与 7 条常用快捷键的对齐列表（`Ctrl+P` Quick Open、`Ctrl+Shift+F` Global Search、`F1` Command Palette、`Ctrl+B` Toggle Sidebar、`Ctrl+Shift+B` Toggle AI Dock、`Ctrl+J` Toggle Bottom Panel、`Ctrl+L` Send Context to AI；窄终端自动回退为单行字标，不再压窄 Logo）。
+- **右侧 AI CLI 停靠区**：固定停靠右侧（`ai_dock_position` 已移除，旧配置中的该键会被忽略；`Ctrl+J` 仅控制底部面板），由 Kurode 绘制会话管理标题栏、PTY 会话标签与收起/展开/最大化/新建控制；会话运行时，其余内容直接渲染 PTY 快照，由各 AI CLI 自行负责内部界面与交互。支持收起/展开（`Ctrl+Shift+B`、顶栏 `AI` 按钮或 Dock 标题栏 `→`；收起仅隐藏布局、PTY 会话保持运行，焦点回到编辑器）以及单窗格临时全屏最大化（`Ctrl+Shift+M`）。空会话时由 Kurode 显示通用启动提示。
+- **欢迎页**：无打开标签时展示大号像素风 `KURODE` 双色块状 Logo、副标题与 4 条常用快捷键（`Ctrl+P` Quick Open、`F1` Command Palette、`Ctrl+L` Send Context to AI、`Ctrl+B` Toggle Sidebar）；宽屏排列为两列，窄屏回退为单列，Logo 在不足 53 列时回退为单行字标。
 - **鼠标拖拽调宽**：所有窗格分割线支持鼠标左键按下拖拽实时调宽，并记住用户各栏百分比偏好。
 
 ### 3.2 主题与 Nerd Font 视觉系统
@@ -353,6 +353,8 @@ debounce_ms = 80
 escape_hatches = ["Alt+Left", "Alt+Right", "Alt+Up", "Alt+Down", "Ctrl+`", "Ctrl+Shift+P", "F1"]
 scrollback_lines = 10000
 osc52_max_bytes = 100000       # OSC 52 上限：base64 编码后的载荷字节数（默认 100000，最大 10000000，0 禁用）
+cell_width_px = 8              # CSI 14 t 回报的单元格像素宽（1–64）
+cell_height_px = 16            # CSI 14 t 回报的单元格像素高（1–64）
 allow_pty_clipboard = false    # 是否允许 PTY 子进程通过 OSC 52 改写宿主剪贴板
 default_preset = "claude"
 

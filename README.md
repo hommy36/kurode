@@ -10,9 +10,9 @@ Kurode 以纯 Rust 构建：`ratatui` 终端渲染、`ropey` 文本 Rope、`port
 
 M1 / M1.5 建立了可运行的最小 IDE 闭环，M2 打通了编辑器 ↔ AI CLI 双向协同与双模审查，M3 补齐核心编辑体验，M4 加入异步 LSP 代码智能与内置 Lua 5.4 插件引擎，M5 完成 LSP 二期重度编辑能力、SSH/OSC 52 剪贴板与跨平台构建/性能验收：
 
-- **VSCode 风格顶栏与三栏 IDE 骨架**：顶部 1 行菜单栏（`◆ Kurode` 品牌 + `File / Edit / Selection / View / Go / Terminal / Help` 下拉菜单、前进/后退、搜索框与右侧布局开关），下方为 Activity Bar、Explorer 文件树、多标签代码编辑器、固定右侧的 AI CLI 停靠区、底部面板与状态栏；所有窗格分割线可鼠标拖拽调宽。窄终端下顶栏会响应式隐藏搜索框和部分菜单项，优先保留右侧布局按钮。欢迎页展示大号像素风 `KURODE` Logo、副标题与 7 条常用快捷键对齐列表（窄终端自动回退为单行字标）。
-- **顶栏布局按钮与 AI Dock 收起恢复**：顶栏右侧常驻分屏、底栏（`▄`）、侧边栏（`◧`）、`AI`（AI Dock）四个按钮；收起 AI Dock 仅隐藏布局、保留所有 PTY 会话与标签页，随时点击顶栏 `AI` 按钮（或 `Ctrl+Shift+B` / Dock 标题栏 `→`）恢复。顶栏菜单支持鼠标点击与 `↑/↓/Enter/Esc/←/→` 键盘操作。
-- **VSCode 风格底部面板**：AI Dock 固定停靠右侧，不再与底部切换；底部面板由 `Ctrl+J` 或顶栏 `▄` 按钮展开/收起，内置 `Problems`、`Output`、`Terminal` 三个可点击标签页。当前 Problems 展示 LSP 诊断（`Alt+E` 可直达），Output / Terminal 为后续构建输出、工具输出与集成终端预留（显示占位说明）。
+- **VSCode 风格顶栏与三栏 IDE 骨架**：顶部 1 行菜单栏（`◆ Kurode` 品牌 + `File / Edit / Selection / View / Go / Terminal / Help` 下拉菜单、前进/后退、搜索框与右侧布局开关），下方为 Activity Bar、Explorer 文件树、多标签代码编辑器、固定右侧的 AI CLI 停靠区、底部面板与状态栏；所有窗格分割线可鼠标拖拽调宽。窄终端下顶栏会响应式隐藏搜索框和部分菜单项，优先保留右侧布局按钮。欢迎页展示大号像素风 `KURODE` Logo、副标题与 4 条常用快捷键（宽屏两列、窄屏单列；窄终端 Logo 自动回退为单行字标）。
+- **顶栏布局按钮与 AI Dock 收起恢复**：顶栏右侧常驻分屏、底栏（`▤`）、侧边栏（`◧`）、`AI`（AI Dock）四个按钮；收起 AI Dock 仅隐藏布局、保留所有 PTY 会话与标签页，顶栏按钮变为 `AI+`，随时点击（或 `Ctrl+Shift+B` / Dock 标题栏 `→`）恢复。顶栏菜单支持鼠标点击与 `↑/↓/Enter/Esc/←/→` 键盘操作。
+- **VSCode 风格底部面板**：AI Dock 固定停靠右侧，不再与底部切换；底部面板由 `Ctrl+J` 或顶栏 `▤` 按钮展开/收起，内置 `Problems`、`Output`、`Terminal` 三个可点击标签页。当前 Problems 展示 LSP 诊断（`Alt+E` 可直达），Output / Terminal 为后续构建输出、工具输出与集成终端预留（显示占位说明）。
 - **编辑能力**：文件树浏览与打开、Rope 文本缓冲、多标签（脏标记）、保存、撤销/重做、Unicode 字素光标移动、宽字符安全渲染、选中/拖拽选择、复制/剪切/粘贴、缩进/反缩进、Enter 自动缩进、CRLF 保留；未保存标签关闭保护。
 - **真实嵌入式终端**：`portable-pty` 驱动 ConPTY / Unix PTY，`alacritty_terminal` 解析完整 VT 状态；支持 24-bit 颜色、宽字符、回滚历史、Alternate Screen、光标形状/显隐、OSC 10/11/12 颜色查询响应、模式感知 Bracketed Paste、Kitty 键盘协议协商、SGR 鼠标上报、进程退出提示。
 - **AI Dock 与窗口适配**：多 PTY 标签页、`+` 预设选择浮层、已安装检测、默认预设不可用时自动回退 Shell、Windows `.cmd/.bat` shim 包装、PTY resize 30ms 尾缘防抖。
@@ -33,9 +33,9 @@ M1 / M1.5 建立了可运行的最小 IDE 闭环，M2 打通了编辑器 ↔ AI 
 - **鼠标交互增强**：编辑器支持双击选词、三击选整行、拖拽选区靠近边缘自动滚动（兼容语法高亮、宽字符/CJK 与行内审查）。
 - **语言与 LSP 配置**：`config` 支持可选的 `<config_dir>/languages.toml`（与 `docs/DESIGN.md` 8.2 结构兼容，支持 `extensions`、`root_markers`、`lsp = { cmd, args }` 与 `fallbacks` 覆盖及校验），内置 Rust（`rust-analyzer`）、TypeScript/JavaScript（`typescript-language-server --stdio`）、Python（`basedpyright-langserver --stdio` / `pyright-langserver --stdio`）、C/C++（`clangd`）默认映射。
 - **异步 LSP 客户端（一期）**：`crates/lsp` 使用标准 JSON-RPC 2.0 `Content-Length` 帧与后台线程/Tokio 通道通信，UI 线程零阻塞；首次打开某语言文件时向上探测 `root_markers` 懒启动对应 Server，同一（语言, root）复用实例，退出时发送 `shutdown` / `exit` 并通过 Job Object/进程组回收子进程。支持 `initialize` / `initialized`、`didOpen` / `didChange` / `didSave` / `didClose`（递增版本号，同步分屏与外部热重载）、`publishDiagnostics`、`definition` 与 `hover`。找不到二进制仅在状态栏显示 `LSP: offline`。
-- **诊断、Problems 与导航**：行号槽显示 `✖` / `⚠` / `ℹ` 诊断标志（不覆盖行内 Review/Git 竖条），出错行行尾渲染自动截断的虚拟摘要（Error > Warning > Info 优先级）；`Alt+E` 或命令面板 `View: Toggle Problems` 打开底部面板的 Problems 标签页，上下选择、点击或回车直达出错文件精确行列；`Ctrl+J` / 顶栏 `▄` / 命令面板 `View: Toggle Bottom Panel` 切换整个底部面板。状态栏显示 `✖/⚠` 计数与 `LSP: rust-analyzer` / `LSP: starting` / `LSP: offline`。
+- **诊断、Problems 与导航**：行号槽显示 `✖` / `⚠` / `ℹ` 诊断标志（不覆盖行内 Review/Git 竖条），出错行行尾渲染自动截断的虚拟摘要（Error > Warning > Info 优先级）；`Alt+E` 或命令面板 `View: Toggle Problems` 打开底部面板的 Problems 标签页，上下选择、点击或回车直达出错文件精确行列；`Ctrl+J` / 顶栏 `▤` / 命令面板 `View: Toggle Bottom Panel` 切换整个底部面板。状态栏显示 `✖/⚠` 计数与 `LSP: rust-analyzer` / `LSP: starting` / `LSP: offline`。
 - **定义跳转与 Hover**：`F12` 或 `Ctrl+左键` 跳转定义（支持跨文件，LSP UTF-16 ↔ 编辑器字符列转换准确处理 CJK / Emoji），`Alt+-` / `Alt+=` 在全局跳转栈中后退/前进；`Ctrl+K Ctrl+I` 或命令面板 `LSP: Show Hover` 弹出轻量 Hover 浮层，按 `Esc`、移动光标或点击自动关闭，打开时不显示后台编辑器光标。
-- **内置 Lua 5.4 插件引擎**：`crates/plugin` 使用 `mlua`（`lua54` + `vendored`）静态编入 Lua 5.4，扫描全局 `<config_dir>/plugins/*.lua` 与工作区 `.kurode/plugins/*.lua`。项目级插件默认不加载并提示，需执行命令面板 `Plugins: Trust Workspace Plugins`；所有脚本加载与回调受指令数 + 50ms 时间预算保护，死循环插件会安全中止并弹出 Warn Toast；`Plugins: Reload All` 清空旧状态并热重载全部已授权插件。
+- **内置 Lua 5.4 插件引擎**：`crates/plugin` 使用 `mlua`（`lua54` + `vendored`）静态编入 Lua 5.4，扫描全局 `<config_dir>/plugins/*.lua` 与工作区 `.kurode/plugins/*.lua`。项目级插件默认不加载并提示，需执行命令面板 `Plugins: Trust Workspace Plugins`；每个插件运行在独立工作线程与 Lua VM 中，标准库/`ide` 表只读、跨插件隔离；脚本加载与回调受指令数 + 50ms 时间预算及主线程硬超时保护，超时（含卡在 C 函数中的插件）会放弃旧 VM 并按插件重建，弹出 Warn Toast；`Plugins: Reload All` 清空旧状态并热重载全部已授权插件。
 - **`ide.*` API 与示例插件**：支持 `ide.register_command({ id, title, keybinding }, fn)`（兼容 `(id, opts, fn)` 与 `keymap` 写法）、`ide.on`（`on_open` / `on_save` / `on_diagnostics`）、`ide.buffer.path/text/selection/diagnostics`、`ide.pty.active/send(id, text, submit)`（`submit == false` 走模式感知 Bracketed Paste 且不追加回车）、`ide.ui.notify(message, level)`。回调只收集效果列表交回主循环执行。示例 `examples/plugins/send_diagnostics_to_ai.lua` 可将当前文件 LSP 诊断发送到活跃 AI CLI。
 - **LSP 二期：补全、签名、重命名、Code Action**：
   - 自动补全（`textDocument/completion`）：`Ctrl+Space` 或输入 `.` / `::` 自动触发，光标附近渲染带 kind 图标/标签的补全浮层，支持实时模糊过滤、`Up/Down` 选择、`Tab/Enter` 采纳、`Esc` 取消；正确应用 `textEdit` 或 `insertText`，并剥离 `${1:name}` / `$0` 等 snippet 占位符。
@@ -90,6 +90,8 @@ debounce_ms = 80                # 工作区文件监听防抖窗口（10–2000m
 [terminal]
 osc52_max_bytes = 100000        # OSC 52 上限：base64 编码后的载荷字节数（默认 100000，最大 10000000，0 禁用）
 allow_pty_clipboard = false     # 是否允许 AI CLI 子进程通过 OSC 52 写宿主剪贴板
+cell_width_px = 8               # CSI 14 t 回报的单元格像素宽（1–64）
+cell_height_px = 16             # CSI 14 t 回报的单元格像素高（1–64）
 ```
 
 `baseline_strategy` 同时兼容连字符写法（`on-open` / `on-ai-active` / `git-head`）。文件监听会忽略 `.git`、`target` 与 `node_modules` 目录。
@@ -168,8 +170,8 @@ base = "tokyo-night"          # 可省略；自定义主题默认基于 tokyo-ni
 | `Ctrl+B` | 折叠/展开左侧栏 |
 | ``Ctrl+` `` | 聚焦 AI Dock；再次按下折叠并回到编辑器 |
 | `Ctrl+Shift+B` | 收起 / 展开右侧 AI Dock（右侧栏）；AI CLI 聚焦时同样可用，收起后焦点回到编辑器；收起后 PTY 会话继续运行，可点击顶栏 `AI` 按钮恢复 |
-| 顶栏菜单 / 按钮（鼠标） | 点击 `File / Edit / Selection / View / Go / Terminal / Help` 展开下拉命令菜单；点击搜索框打开 Quick Open；点击右侧按钮切换分屏、底部面板（`▄`）、侧边栏（`◧`）、AI Dock（`󰚩 AI`） |
-| `Ctrl+J` | 展开/收起底部面板（`Problems` / `Output` / `Terminal` 标签页）；顶栏 `▄` 按钮等效 |
+| 顶栏菜单 / 按钮（鼠标） | 点击 `File / Edit / Selection / View / Go / Terminal / Help` 展开下拉命令菜单；点击搜索框打开 Quick Open；点击右侧按钮切换分屏、底部面板（`▤`）、侧边栏（`◧`）、AI Dock（`󰚩 AI`） |
+| `Ctrl+J` | 展开/收起底部面板（`Problems` / `Output` / `Terminal` 标签页）；顶栏 `▤` 按钮等效 |
 | `Ctrl+Shift+M` | AI Dock 单窗格临时最大化/还原 |
 | 鼠标点击 Dock 标题栏按钮 | 收起右侧栏（`→`，仅折叠不关闭 PTY）、最大化、新建终端标签；顶栏 `AI` 按钮同样可收起/恢复 |
 | 鼠标拖拽分割线 | 实时调整侧栏、AI Dock、分屏宽度/高度（30ms 防抖后同步 PTY 尺寸），松手后写入 `layout.toml` |

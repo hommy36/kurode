@@ -13,6 +13,10 @@ pub enum TermError {
         "invalid terminal size {cols}x{rows}; columns must be 2..=1000 and rows must be 1..=500"
     )]
     InvalidDimensions { cols: u16, rows: u16 },
+    #[error(
+        "invalid terminal cell size {cell_width}x{cell_height}; cell dimensions must be 1..=64"
+    )]
+    InvalidCellSize { cell_width: u16, cell_height: u16 },
     #[error("terminal working directory does not exist: {0}")]
     InvalidWorkingDirectory(PathBuf),
     #[error("failed to create PTY: {0}")]

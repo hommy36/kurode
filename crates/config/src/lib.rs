@@ -189,6 +189,10 @@ pub struct TerminalConfig {
     /// Allow child processes in the AI dock to overwrite the host clipboard
     /// via OSC 52. Disabled by default to prevent silent clipboard hijacking.
     pub allow_pty_clipboard: bool,
+    /// Reported terminal cell width in pixels for CSI 14 t size queries.
+    pub cell_width_px: u16,
+    /// Reported terminal cell height in pixels for CSI 14 t size queries.
+    pub cell_height_px: u16,
     pub default_preset: String,
     pub presets: Vec<TerminalPreset>,
 }
@@ -208,6 +212,8 @@ impl Default for TerminalConfig {
             scrollback_lines: 10_000,
             osc52_max_bytes: 100_000,
             allow_pty_clipboard: false,
+            cell_width_px: 8,
+            cell_height_px: 16,
             default_preset: "claude".to_owned(),
             presets: default_presets(),
         }
@@ -298,6 +304,14 @@ impl Config {
             return invalid(format!(
                 "terminal.osc52_max_bytes must be at most 10000000 (got {}); use 0 to disable OSC 52",
                 self.terminal.osc52_max_bytes
+            ));
+        }
+        if !(1..=64).contains(&self.terminal.cell_width_px)
+            || !(1..=64).contains(&self.terminal.cell_height_px)
+        {
+            return invalid(format!(
+                "terminal.cell_width_px and terminal.cell_height_px must be between 1 and 64 (got {}x{})",
+                self.terminal.cell_width_px, self.terminal.cell_height_px
             ));
         }
         if self.terminal.presets.is_empty() {
@@ -924,6 +938,8 @@ mod tests {
         assert_eq!(config.review.debounce_ms, 80);
         assert_eq!(config.terminal.scrollback_lines, 10_000);
         assert_eq!(config.terminal.osc52_max_bytes, 100_000);
+        assert_eq!(config.terminal.cell_width_px, 8);
+        assert_eq!(config.terminal.cell_height_px, 16);
         assert_eq!(config.terminal.default_preset, "claude");
         assert_eq!(config.terminal.presets.len(), 6);
         assert!(config.resolve_preset("Claude").is_some());
@@ -1420,6 +1436,22 @@ word_wrap = true
             "{:?}",
             loaded.warnings
         );
+    }
+
+    #[test]
+    fn validates_cell_pixel_dimensions() {
+        let mut config = Config::default();
+        config.terminal.cell_width_px = 0;
+        assert!(config.validate().is_err());
+        config.terminal.cell_width_px = 65;
+        assert!(config.validate().is_err());
+        config.terminal.cell_width_px = 10;
+        config.terminal.cell_height_px = 20;
+        assert!(config.validate().is_ok());
+        config.terminal.cell_height_px = 0;
+        assert!(config.validate().is_err());
+        config.terminal.cell_height_px = 65;
+        assert!(config.validate().is_err());
     }
 
     #[test]

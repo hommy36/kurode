@@ -747,13 +747,23 @@ fn render_top_bar(
     );
     let icon_style = view.config.ui.icons;
     let open_menu = view.top_bar.menu.map(|menu| menu.menu);
+    let ai_icon = if view.top_bar.dock_visible || view.top_bar.dock_maximized {
+        icons::topbar_ai_icon(icon_style)
+    } else {
+        let restore = icons::topbar_ai_restore_icon(icon_style);
+        if UnicodeWidthStr::width(restore) as u16 + 2 <= area.width {
+            restore
+        } else {
+            "+"
+        }
+    };
 
     // Right-aligned layout controls. The AI Dock toggle is rightmost so it
     // remains reachable on narrow terminals and after the dock is collapsed.
     let controls: [(HitTarget, &'static str, bool); 4] = [
         (
             HitTarget::TopToggleAiDock,
-            icons::topbar_ai_icon(icon_style),
+            ai_icon,
             view.top_bar.dock_visible || view.top_bar.dock_maximized,
         ),
         (
@@ -1867,14 +1877,11 @@ fn render_welcome(buffer: &mut Buffer, area: Rect, theme: &Theme) {
     const LOGO_ROWS: usize = 5;
     // Six 4x5 glyphs rendered two terminal columns per pixel, one column gap.
     const LOGO_WIDTH: u16 = 53;
-    const SHORTCUTS: [(&str, &str); 7] = [
+    const SHORTCUTS: [(&str, &str); 4] = [
         ("Ctrl+P", "Quick Open"),
-        ("Ctrl+Shift+F", "Global Search"),
         ("F1", "Command Palette"),
-        ("Ctrl+B", "Toggle Sidebar"),
-        ("Ctrl+Shift+B", "Toggle AI Dock"),
-        ("Ctrl+J", "Toggle Bottom Panel"),
         ("Ctrl+L", "Send Context to AI"),
+        ("Ctrl+B", "Toggle Sidebar"),
     ];
     let text_width = area.width.saturating_sub(4).min(86) as usize;
     let subtitle_lines =
@@ -1889,15 +1896,32 @@ fn render_welcome(buffer: &mut Buffer, area: Rect, theme: &Theme) {
         .map(|(_, desc)| UnicodeWidthStr::width(*desc))
         .max()
         .unwrap_or(0) as u16;
-    let gap: u16 = if area.width >= key_width + desc_width + 4 {
+    let gap = 2;
+    let block_width = key_width + gap + desc_width;
+    let column_width = |items: &[(&str, &str)]| {
+        let desc_width = items
+            .iter()
+            .map(|(_, desc)| UnicodeWidthStr::width(*desc))
+            .max()
+            .unwrap_or(0) as u16;
+        key_width + gap + desc_width
+    };
+    let left_column_width = column_width(&SHORTCUTS[..2]);
+    let right_column_width = column_width(&SHORTCUTS[2..]);
+    let column_gap = 4;
+    let two_columns = area.width
+        >= left_column_width
+            .saturating_add(column_gap)
+            .saturating_add(right_column_width)
+            .saturating_add(4);
+    let shortcut_rows = if two_columns {
         2
     } else {
-        1
+        SHORTCUTS.len() as u16
     };
-    let block_width = key_width + gap + desc_width;
     let big_logo = area.width >= LOGO_WIDTH;
     let logo_height = if big_logo { LOGO_ROWS as u16 } else { 1 };
-    let total_height = logo_height + 1 + subtitle_lines.len() as u16 + 1 + SHORTCUTS.len() as u16;
+    let total_height = logo_height + 1 + subtitle_lines.len() as u16 + 1 + shortcut_rows;
     let start_y = area.y + area.height.saturating_sub(total_height) / 2;
     let mut y = start_y;
 
@@ -1972,15 +1996,28 @@ fn render_welcome(buffer: &mut Buffer, area: Rect, theme: &Theme) {
     }
     y = y.saturating_add(1);
 
-    let block_x = area.x + area.width.saturating_sub(block_width) / 2;
-    for (key, desc) in SHORTCUTS {
-        if y >= area.bottom() {
-            break;
+    let shortcuts_width = if two_columns {
+        left_column_width + column_gap + right_column_width
+    } else {
+        block_width
+    };
+    let block_x = area.x + area.width.saturating_sub(shortcuts_width) / 2;
+    for (index, (key, desc)) in SHORTCUTS.into_iter().enumerate() {
+        let column = if two_columns { index / 2 } else { 0 };
+        let row = if two_columns { index % 2 } else { index };
+        let column_x = if column == 1 {
+            block_x + left_column_width + column_gap
+        } else {
+            block_x
+        };
+        let row_y = y.saturating_add(row as u16);
+        if row_y >= area.bottom() {
+            continue;
         }
         draw_text(
             buffer,
-            block_x,
-            y,
+            column_x,
+            row_y,
             key,
             area.right(),
             Style::default()
@@ -1990,13 +2027,12 @@ fn render_welcome(buffer: &mut Buffer, area: Rect, theme: &Theme) {
         );
         draw_text(
             buffer,
-            block_x.saturating_add(key_width + gap),
-            y,
+            column_x.saturating_add(key_width + gap),
+            row_y,
             desc,
             area.right(),
             Style::default().fg(theme.fg_primary).bg(theme.bg_editor),
         );
-        y = y.saturating_add(1);
     }
 }
 
@@ -2538,11 +2574,11 @@ fn render_dock(
         .active_terminal
         .is_some_and(|id| view.terminals.contains(id))
     {
-        render_dock_empty(buffer, content, theme, view);
+        render_dock_empty(buffer, content, theme);
         return;
     }
     let Some(snapshot) = snapshot else {
-        render_dock_empty(buffer, content, theme, view);
+        render_dock_empty(buffer, content, theme);
         return;
     };
     let focused = view.focus == Focus::AiDock;
@@ -2575,12 +2611,20 @@ fn render_dock_tabs(
     let active_index = view
         .active_terminal
         .and_then(|id| sessions.iter().position(|session| session.id() == id));
+    let icon_style = view.config.ui.icons;
+    let two_rows = area.height >= 2;
+    let header = Rect::new(area.x, area.y, area.width, 1);
+    let tabs_row = if two_rows {
+        Rect::new(area.x, area.y + 1, area.width, 1)
+    } else {
+        area
+    };
 
-    let width = area.width;
+    let width = tabs_row.width;
     let show_maximize = width >= 20;
     let show_new = width >= 14;
     let show_collapse = width >= 6;
-    let reserve: u16 = if show_maximize {
+    let action_reserve: u16 = if show_maximize {
         9
     } else if show_new {
         6
@@ -2589,7 +2633,32 @@ fn render_dock_tabs(
     } else {
         0
     };
-    let tabs_area = Rect::new(area.x, area.y, width.saturating_sub(reserve), 1);
+
+    if two_rows {
+        let title_x = header.x.saturating_add(1);
+        let title_limit = header
+            .right()
+            .saturating_sub(action_reserve)
+            .saturating_sub(1);
+        if title_limit > title_x.saturating_add(1) {
+            let title =
+                truncate_display("AI SESSIONS", title_limit.saturating_sub(title_x) as usize);
+            draw_text(
+                buffer,
+                title_x,
+                header.y,
+                &title,
+                title_limit,
+                Style::default()
+                    .fg(theme.fg_muted)
+                    .bg(theme.bg_tab_inactive)
+                    .add_modifier(Modifier::BOLD),
+            );
+        }
+    }
+
+    let reserve: u16 = if two_rows { 0 } else { action_reserve };
+    let tabs_area = Rect::new(tabs_row.x, tabs_row.y, width.saturating_sub(reserve), 1);
     let widths: Vec<u16> = sessions
         .iter()
         .map(|session| {
@@ -2598,7 +2667,6 @@ fn render_dock_tabs(
         })
         .collect();
     let (placed, has_left, has_right) = place_tabs(&widths, tabs_area, active_index);
-    let icon_style = view.config.ui.icons;
     for (pos, placed_tab) in placed.iter().enumerate() {
         let index = placed_tab.index;
         let Some(session) = sessions.get(index) else {
@@ -2734,50 +2802,40 @@ fn render_dock_tabs(
         hits.push(HitTarget::DockTabNext, next_rect);
     }
 
-    let right = area.right();
+    let action_row = header;
+    let action_right = action_row.right();
     if show_collapse {
-        let collapse_x = if show_new {
-            if show_maximize {
-                right.saturating_sub(9)
-            } else {
-                right.saturating_sub(6)
-            }
-        } else {
-            right.saturating_sub(3)
-        };
-        let collapse_rect = Rect::new(collapse_x, area.y, 3, 1);
-        let collapse_icon = icons::dock_collapse_icon(icon_style);
+        let collapse_x = action_right.saturating_sub(action_reserve);
+        let collapse_rect = Rect::new(collapse_x, action_row.y, 3, 1);
         draw_dock_action_button(
             buffer,
             theme,
             collapse_rect,
-            collapse_icon,
+            icons::dock_collapse_icon(icon_style),
             theme.fg_muted,
             HitTarget::DockCollapseButton,
             hits,
         );
     }
     if show_maximize {
-        let max_rect = Rect::new(right.saturating_sub(6), area.y, 3, 1);
-        let max_icon = icons::dock_maximize_icon(layout.dock_maximized, icon_style);
+        let max_rect = Rect::new(action_right.saturating_sub(6), action_row.y, 3, 1);
         draw_dock_action_button(
             buffer,
             theme,
             max_rect,
-            max_icon,
+            icons::dock_maximize_icon(layout.dock_maximized, icon_style),
             theme.fg_muted,
             HitTarget::DockMaximizeButton,
             hits,
         );
     }
     if show_new {
-        let plus_rect = Rect::new(right.saturating_sub(3), area.y, 3, 1);
-        let plus_icon = icons::dock_new_icon(icon_style);
+        let plus_rect = Rect::new(action_right.saturating_sub(3), action_row.y, 3, 1);
         draw_dock_action_button(
             buffer,
             theme,
             plus_rect,
-            plus_icon,
+            icons::dock_new_icon(icon_style),
             theme.fg_accent,
             HitTarget::DockNewButton,
             hits,
@@ -2807,20 +2865,15 @@ fn draw_dock_action_button(
     hits.push(target, rect);
 }
 
-fn render_dock_empty(buffer: &mut Buffer, area: Rect, theme: &Theme, view: &View<'_>) {
+fn render_dock_empty(buffer: &mut Buffer, area: Rect, theme: &Theme) {
     let terminal_bg = terminal_bg_color(theme);
     let primary = Style::default()
         .fg(rgb_color(theme.terminal.foreground))
         .bg(terminal_bg)
         .add_modifier(Modifier::BOLD);
     let muted = Style::default().fg(theme.fg_muted).bg(terminal_bg);
-    let icon_style = view.config.ui.icons;
-    let title = "No AI CLI running";
-    let hint = if icon_style == IconStyle::Ascii {
-        "Press Ctrl+Shift+` (or click +) to launch an AI CLI or shell."
-    } else {
-        "Click + or press Ctrl+Shift+` to launch Claude, Codex, Kimi, OpenCode or Shell."
-    };
+    let title = "No AI session";
+    let hint = "Use + above to start a session";
     let center_y = area.y + area.height / 2;
     for (offset, (text, style)) in [(0i32, (hint, muted)), (-2i32, (title, primary))] {
         let y = center_y as i32 + offset;
@@ -3835,10 +3888,17 @@ mod tests {
         let text = buffer_text(&buffer);
         assert!(text.contains("src"), "sidebar lists directories");
         assert!(text.contains("README.md"));
-        assert!(text.contains("No AI CLI running"));
+        assert!(text.contains("No AI session"));
+        assert!(text.contains("Use + above to start a session"));
+        assert!(!text.contains("Claude, Codex, Kimi"));
         assert!(text.contains("A zero-VRAM TUI IDE"));
         assert!(text.contains("Kurode"));
         assert!(cursor.is_none());
+
+        let dock_layout = Layout::compute(Rect::new(0, 0, 140, 40), &ui.layout_state);
+        assert_eq!(dock_layout.dock_tabs.height, 2);
+        assert_eq!(dock_layout.dock_content.y, dock_layout.dock_tabs.bottom());
+        assert!(text.contains("AI SESSIONS"));
 
         // Hit testing: sidebar row, activity icon, separator, dock plus button.
         let layout = Layout::compute(Rect::new(0, 0, 140, 40), &ui.layout_state);
@@ -6876,6 +6936,10 @@ FOO end
         let (buffer, _) = draw_ui(&mut ui, &view, 140, 40);
         let text = buffer_text(&buffer);
         assert!(text.contains("File"));
+        assert!(
+            text.contains("AI+"),
+            "collapsed dock has a restore affordance"
+        );
         let ai_region = ui
             .hits
             .regions()
@@ -6920,7 +6984,7 @@ FOO end
     }
 
     #[test]
-    fn welcome_logo_stays_chunky_and_hints_wrap_on_narrow_panes() {
+    fn welcome_logo_and_shortcuts_adapt_to_narrow_panes() {
         let temp = workspace_fixture();
         let tree = FileTree::new(temp.path()).unwrap();
         let config = Config::default();
@@ -6939,6 +7003,11 @@ FOO end
         assert!(text.contains("A zero-VRAM TUI IDE"));
         assert!(text.contains("Quick Open"));
         assert!(text.contains("Toggle Sidebar"));
+        assert!(text.contains("Command Palette"));
+        assert!(text.contains("Send Context to AI"));
+        assert!(!text.contains("Global Search"));
+        assert!(!text.contains("Toggle AI Dock"));
+        assert!(!text.contains("Toggle Bottom Panel"));
 
         // 50 columns: editor content is 47 columns, so fall back to the clean
         // wordmark instead of squeezing the block logo horizontally.
@@ -6949,8 +7018,9 @@ FOO end
             !text.contains('█'),
             "narrow pane avoids skinny block glyphs"
         );
-        assert!(text.contains("Toggle Bottom Panel"));
-        assert!(text.contains("Toggle AI Dock"));
+        assert!(text.contains("Send Context to AI"));
+        assert!(!text.contains("Toggle Bottom Panel"));
+        assert!(!text.contains("Toggle AI Dock"));
 
         let wrapped = wrap_welcome_line("one two three four five six", 10);
         assert_eq!(wrapped, vec!["one two", "three four", "five six"]);
@@ -7130,6 +7200,25 @@ mod extra_regression_tests {
     }
 
     #[test]
+    fn top_bar_bottom_panel_toggle_uses_a_recognizable_panel_glyph() {
+        let config = Config::default();
+        let (_temp, tree) = fixture();
+        let manager = manager();
+        let mut ui = Ui::new(Theme::tokyo_night(), &config);
+        let view = base_view(&config, &tree, &manager, "demo");
+        let (buffer, _) = draw_ui(&mut ui, &view, 80, 10);
+        let button = ui
+            .hits
+            .regions()
+            .iter()
+            .find(|region| region.target == HitTarget::TopToggleBottomPanel)
+            .expect("bottom panel toggle")
+            .rect;
+
+        assert_eq!(buffer[(button.x + 1, button.y)].symbol(), "▤");
+    }
+
+    #[test]
     fn extreme_narrow_top_bar_keeps_small_controls_that_fit() {
         let config = Config::default();
         let (_temp, tree) = fixture();
@@ -7157,6 +7246,7 @@ mod extra_regression_tests {
             ),
         ];
         let ai_width = widths[0].1;
+        let ai_min_width = 3;
         let min_width = widths.iter().map(|(_, width)| *width).min().unwrap();
         for width in 1u16..=(ai_width + 4).max(12) {
             let _ = draw_ui(&mut ui, &view, width, 10);
@@ -7177,7 +7267,7 @@ mod extra_regression_tests {
             let ai = controls
                 .iter()
                 .find(|region| region.target == HitTarget::TopToggleAiDock);
-            if width >= ai_width {
+            if width >= ai_min_width {
                 let ai = ai.unwrap_or_else(|| panic!("AI control missing at width {width}"));
                 assert_eq!(
                     ai.rect.right(),
@@ -7661,5 +7751,41 @@ mod extra_regression_tests {
         assert_eq!(item_cell.fg, theme.fg_bright);
         assert!(item_cell.modifier.contains(Modifier::BOLD));
         assert!(item_cell.modifier.contains(Modifier::UNDERLINED));
+    }
+    #[test]
+    fn dock_header_title_does_not_overlap_action_buttons() {
+        let config = Config::default();
+        let (_temp, tree) = fixture();
+        let manager = manager();
+        let ui = Ui::new(Theme::tokyo_night(), &config);
+        let view = base_view(&config, &tree, &manager, "demo");
+        let layout = Layout::compute(Rect::new(0, 0, 140, 40), &ui.layout_state);
+        let theme = Theme::tokyo_night();
+        for (width, reserve) in [
+            (6u16, 3u16),
+            (13, 3),
+            (14, 6),
+            (17, 6),
+            (18, 6),
+            (20, 9),
+            (24, 9),
+            (40, 9),
+        ] {
+            let area = Rect::new(0, 0, width, 2);
+            let mut buffer = Buffer::empty(area);
+            let mut hits = HitMap::default();
+            render_dock_tabs(&mut buffer, area, &layout, &theme, &view, &mut hits);
+            let button_start = width.saturating_sub(reserve);
+            if button_start >= 2 {
+                let boundary_cell = buffer
+                    .cell((button_start.saturating_sub(1), 0))
+                    .expect("boundary cell")
+                    .symbol();
+                assert_eq!(
+                    boundary_cell, " ",
+                    "AI SESSIONS must stop before action buttons at width {width}"
+                );
+            }
+        }
     }
 }

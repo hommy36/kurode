@@ -6,12 +6,21 @@
 //! budget so a runaway plugin is aborted without freezing the UI. Callbacks
 //! only record [`PluginEffect`] values; the application applies them after the
 //! Lua call returns, avoiding re-entrant locks into the UI state.
+//!
+//! Each plugin runs in its own worker thread with its own Lua VM. Calls from
+//! the manager wait on a bounded channel receive, so even a blocking C function
+//! cannot freeze the manager: the worker is abandoned, rebuilt from source and
+//! the call returns a warning.
 
 use std::cell::RefCell;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
+use std::sync::{Arc, Mutex};
+use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use mlua::chunk::ChunkMode;
@@ -41,6 +50,7 @@ const MAX_HOOKS_PER_PLUGIN: usize = 128;
 const MAX_HOOKS_GLOBAL: usize = 256;
 const MAX_STRING_REP_BYTES: usize = 8 * 1024 * 1024;
 const MAX_STRING_PATTERN_BYTES: usize = 4096;
+const HARD_TIMEOUT_MARGIN: Duration = Duration::from_millis(250);
 
 /// Execution budget applied to every plugin chunk and callback.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -189,35 +199,14 @@ pub struct PluginLoadOutcome {
     pub effects: Vec<PluginEffect>,
 }
 
-struct RegisteredCommand {
-    info: PluginCommandInfo,
-    scope: PluginScope,
-    key: RegistryKey,
-}
-
-struct RegisteredHook {
-    event: PluginEvent,
-    plugin: String,
-    key: RegistryKey,
-}
-
 struct PendingCommand {
     info: PluginCommandInfo,
-    scope: PluginScope,
     key: RegistryKey,
 }
 
 struct PendingHook {
     event: PluginEvent,
     key: RegistryKey,
-}
-
-impl std::fmt::Debug for RegisteredCommand {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("RegisteredCommand")
-            .field("info", &self.info)
-            .finish()
-    }
 }
 
 #[derive(Default)]
@@ -316,19 +305,436 @@ struct LuaVm {
     budget: Rc<RefCell<BudgetState>>,
 }
 
-/// Embedded plugin manager owning the Lua VM and all registered callbacks.
+enum WorkerRequest {
+    Load(LoadRequest),
+    InvokeCommand {
+        command_id: String,
+        context: PluginContext,
+    },
+    InvokeHook {
+        hook_index: usize,
+        event: PluginEvent,
+        context: PluginContext,
+    },
+}
+
+struct LoadRequest {
+    source: String,
+    path: PathBuf,
+    name: String,
+    scope: PluginScope,
+    existing_commands: usize,
+    existing_hooks: usize,
+}
+
+struct LoadReply {
+    error: Option<String>,
+    commands: Vec<PluginCommandInfo>,
+    hooks: Vec<PluginEvent>,
+    warnings: Vec<String>,
+    effects: Vec<PluginEffect>,
+}
+
+struct RunReply {
+    outcome: PluginRunOutcome,
+    instructions: u64,
+}
+
+enum WorkerResponse {
+    Load(LoadReply),
+    Run(RunReply),
+}
+
+#[derive(Default)]
+struct WorkerPluginState {
+    name: String,
+    commands: HashMap<String, RegistryKey>,
+    hooks: Vec<(PluginEvent, RegistryKey)>,
+}
+
+struct WorkerHandle {
+    tx: Sender<WorkerRequest>,
+    rx: Arc<Mutex<Receiver<WorkerResponse>>>,
+    _join: Option<JoinHandle<()>>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CallFailure {
+    Timeout,
+    Disconnected,
+}
+
+struct FailureInfo {
+    outcome: PluginRunOutcome,
+    elapsed: Duration,
+    timed_out: bool,
+}
+
+enum SendError {
+    Unavailable(String),
+    Disconnected,
+}
+
+fn spawn_worker(budget_config: PluginBudget) -> WorkerHandle {
+    let (tx, request_rx) = mpsc::channel::<WorkerRequest>();
+    let (response_tx, rx) = mpsc::channel::<WorkerResponse>();
+    let join = thread::Builder::new()
+        .name("kurode-plugin-worker".to_owned())
+        .spawn(move || {
+            let vm = create_lua_vm(budget_config);
+            let mut plugin_state = WorkerPluginState::default();
+            while let Ok(request) = request_rx.recv() {
+                match request {
+                    WorkerRequest::Load(request) => {
+                        let reply = worker_load(&vm, &mut plugin_state, request);
+                        if response_tx.send(WorkerResponse::Load(reply)).is_err() {
+                            break;
+                        }
+                    }
+                    WorkerRequest::InvokeCommand {
+                        command_id,
+                        context,
+                    } => {
+                        let reply =
+                            worker_invoke_command(&vm, &plugin_state, &command_id, &context);
+                        if response_tx.send(WorkerResponse::Run(reply)).is_err() {
+                            break;
+                        }
+                    }
+                    WorkerRequest::InvokeHook {
+                        hook_index,
+                        event,
+                        context,
+                    } => {
+                        let reply =
+                            worker_invoke_hook(&vm, &plugin_state, hook_index, event, &context);
+                        if response_tx.send(WorkerResponse::Run(reply)).is_err() {
+                            break;
+                        }
+                    }
+                }
+            }
+        })
+        .expect("failed to spawn plugin worker thread");
+    WorkerHandle {
+        tx,
+        rx: Arc::new(Mutex::new(rx)),
+        _join: Some(join),
+    }
+}
+
+fn exchange(
+    worker: &WorkerHandle,
+    request: WorkerRequest,
+    timeout: Duration,
+) -> Result<WorkerResponse, CallFailure> {
+    worker
+        .tx
+        .send(request)
+        .map_err(|_| CallFailure::Disconnected)?;
+    let receiver = worker
+        .rx
+        .lock()
+        .unwrap_or_else(|poison| poison.into_inner());
+    match receiver.recv_timeout(timeout) {
+        Ok(response) => Ok(response),
+        Err(RecvTimeoutError::Timeout) => Err(CallFailure::Timeout),
+        Err(RecvTimeoutError::Disconnected) => Err(CallFailure::Disconnected),
+    }
+}
+
+fn worker_load(vm: &LuaVm, state: &mut WorkerPluginState, request: LoadRequest) -> LoadReply {
+    let env = match create_plugin_env(&vm.lua) {
+        Ok(env) => env,
+        Err(error) => {
+            return LoadReply {
+                error: Some(format!(
+                    "plugin '{}' failed to prepare environment: {error}",
+                    request.name
+                )),
+                commands: Vec::new(),
+                hooks: Vec::new(),
+                warnings: Vec::new(),
+                effects: Vec::new(),
+            };
+        }
+    };
+    {
+        let mut host = vm.host.borrow_mut();
+        host.pending_commands.clear();
+        host.pending_hooks.clear();
+        host.pending_warnings.clear();
+        host.clear_effects();
+        host.current_plugin = Some(request.name.clone());
+        host.current_scope = Some(request.scope);
+        host.in_callback = false;
+        host.registered_commands = request.existing_commands;
+        host.registered_hooks = request.existing_hooks;
+    }
+    vm.budget.borrow_mut().start();
+    let chunk = vm
+        .lua
+        .load(&request.source)
+        .set_name(format!("@{}", request.path.display()))
+        .set_mode(ChunkMode::Text)
+        .set_environment(env);
+    let result = chunk.exec();
+    let (triggered, reason) = {
+        let mut budget = vm.budget.borrow_mut();
+        budget.stop();
+        (budget.triggered, budget.reason.clone())
+    };
+    let (pending_commands, pending_hooks, pending_warnings, effects) = {
+        let mut host = vm.host.borrow_mut();
+        host.current_plugin = None;
+        host.current_scope = None;
+        let effects = std::mem::take(&mut host.effects);
+        host.effect_bytes = 0;
+        (
+            std::mem::take(&mut host.pending_commands),
+            std::mem::take(&mut host.pending_hooks),
+            std::mem::take(&mut host.pending_warnings),
+            effects,
+        )
+    };
+    if let Err(error) = result {
+        let message = if triggered {
+            let reason = reason.unwrap_or_else(|| "limit".to_owned());
+            format!(
+                "plugin '{}' aborted: execution budget exceeded ({reason})",
+                request.name
+            )
+        } else {
+            format!("plugin '{}' failed: {error}", request.name)
+        };
+        return LoadReply {
+            error: Some(message),
+            commands: Vec::new(),
+            hooks: Vec::new(),
+            warnings: pending_warnings,
+            effects: Vec::new(),
+        };
+    }
+    let mut commands = Vec::with_capacity(pending_commands.len());
+    let mut command_keys = HashMap::new();
+    for pending in pending_commands {
+        commands.push(pending.info.clone());
+        command_keys.insert(pending.info.id, pending.key);
+    }
+    let mut hooks = Vec::with_capacity(pending_hooks.len());
+    let mut hook_keys = Vec::with_capacity(pending_hooks.len());
+    for pending in pending_hooks {
+        hooks.push(pending.event);
+        hook_keys.push((pending.event, pending.key));
+    }
+    state.name = request.name;
+    state.commands = command_keys;
+    state.hooks = hook_keys;
+    LoadReply {
+        error: None,
+        commands,
+        hooks,
+        warnings: pending_warnings,
+        effects,
+    }
+}
+
+fn execute_callback(
+    vm: &LuaVm,
+    plugin_name: &str,
+    func: &Function,
+    payload: Option<Table>,
+    context: &PluginContext,
+) -> FunctionExecution {
+    {
+        let mut host = vm.host.borrow_mut();
+        host.context = context.clone();
+        host.clear_effects();
+        host.in_callback = true;
+    }
+    vm.budget.borrow_mut().start();
+    let call_result = match payload {
+        Some(payload) => func.call::<()>(payload),
+        None => func.call::<()>(()),
+    };
+    let (triggered, reason, instructions) = {
+        let mut budget = vm.budget.borrow_mut();
+        budget.stop();
+        (budget.triggered, budget.reason.clone(), budget.instructions)
+    };
+    let (effects, warnings) = if triggered {
+        let mut host = vm.host.borrow_mut();
+        host.in_callback = false;
+        host.clear_effects();
+        let reason = reason.unwrap_or_else(|| "limit".to_owned());
+        (
+            Vec::new(),
+            vec![format!(
+                "plugin '{plugin_name}' aborted: execution budget exceeded ({reason})"
+            )],
+        )
+    } else if let Err(error) = call_result {
+        let mut host = vm.host.borrow_mut();
+        host.in_callback = false;
+        host.clear_effects();
+        (
+            Vec::new(),
+            vec![format!("plugin '{plugin_name}' error: {error}")],
+        )
+    } else {
+        let mut host = vm.host.borrow_mut();
+        host.in_callback = false;
+        let effects = std::mem::take(&mut host.effects);
+        host.effect_bytes = 0;
+        (effects, Vec::new())
+    };
+    FunctionExecution {
+        outcome: PluginRunOutcome { effects, warnings },
+        instructions,
+    }
+}
+
+fn worker_invoke_command(
+    vm: &LuaVm,
+    state: &WorkerPluginState,
+    command_id: &str,
+    context: &PluginContext,
+) -> RunReply {
+    let Some(key) = state.commands.get(command_id) else {
+        return RunReply {
+            outcome: PluginRunOutcome {
+                effects: Vec::new(),
+                warnings: vec![format!(
+                    "plugin command '{command_id}' is no longer available"
+                )],
+            },
+            instructions: 0,
+        };
+    };
+    let Ok(func) = vm.lua.registry_value::<Function>(key) else {
+        return RunReply {
+            outcome: PluginRunOutcome {
+                effects: Vec::new(),
+                warnings: vec![format!(
+                    "plugin command '{command_id}' is no longer available"
+                )],
+            },
+            instructions: 0,
+        };
+    };
+    let execution = execute_callback(vm, &state.name, &func, None, context);
+    RunReply {
+        outcome: execution.outcome,
+        instructions: execution.instructions,
+    }
+}
+
+fn worker_invoke_hook(
+    vm: &LuaVm,
+    state: &WorkerPluginState,
+    hook_index: usize,
+    event: PluginEvent,
+    context: &PluginContext,
+) -> RunReply {
+    let Some((hook_event, key)) = state.hooks.get(hook_index) else {
+        return RunReply {
+            outcome: PluginRunOutcome {
+                effects: Vec::new(),
+                warnings: vec![format!(
+                    "plugin '{}' hook is no longer available",
+                    state.name
+                )],
+            },
+            instructions: 0,
+        };
+    };
+    if *hook_event != event {
+        return RunReply {
+            outcome: PluginRunOutcome {
+                effects: Vec::new(),
+                warnings: vec![format!(
+                    "plugin '{}' hook for '{}' is no longer available",
+                    state.name,
+                    event.lua_name()
+                )],
+            },
+            instructions: 0,
+        };
+    }
+    let Ok(func) = vm.lua.registry_value::<Function>(key) else {
+        return RunReply {
+            outcome: PluginRunOutcome {
+                effects: Vec::new(),
+                warnings: vec![format!(
+                    "plugin '{}' hook is no longer available",
+                    state.name
+                )],
+            },
+            instructions: 0,
+        };
+    };
+    let mut payload = None;
+    if let Ok(table) = vm.lua.create_table() {
+        let _ = table.set("event", event.lua_name());
+        if let Some(path) = context.path.as_deref() {
+            let _ = table.set("path", path);
+        }
+        let _ = table.set("diagnostics", context.diagnostics.len() as i64);
+        payload = Some(table);
+    }
+    let execution = execute_callback(vm, &state.name, &func, payload, context);
+    RunReply {
+        outcome: execution.outcome,
+        instructions: execution.instructions,
+    }
+}
+
+struct CommandEntry {
+    info: PluginCommandInfo,
+    scope: PluginScope,
+    instance_id: usize,
+}
+
+#[derive(Clone)]
+struct HookEntry {
+    event: PluginEvent,
+    plugin: String,
+    instance_id: usize,
+    hook_index: usize,
+}
+
+enum InstanceStatus {
+    Ready,
+    Failed(String),
+}
+
+struct PluginInstance {
+    name: String,
+    path: PathBuf,
+    scope: PluginScope,
+    source: Arc<str>,
+    baseline_commands: usize,
+    baseline_hooks: usize,
+    worker: Option<WorkerHandle>,
+    status: InstanceStatus,
+}
+
+#[derive(Default)]
+struct RuntimeState {
+    instances: Vec<PluginInstance>,
+    commands: Vec<CommandEntry>,
+    hooks: Vec<HookEntry>,
+}
+
+/// Embedded plugin manager owning per-plugin Lua workers and metadata caches.
 pub struct PluginManager {
     config_dir: PathBuf,
     workspace_root: PathBuf,
     budget_config: PluginBudget,
     workspace_trusted: bool,
     workspace_plugins_pending: usize,
-    lua: Lua,
-    host: Rc<RefCell<HostState>>,
-    budget: Rc<RefCell<BudgetState>>,
     plugins: Vec<PluginDescriptor>,
-    commands: Vec<RegisteredCommand>,
-    hooks: Vec<RegisteredHook>,
+    state: RefCell<RuntimeState>,
 }
 
 impl PluginManager {
@@ -348,19 +754,14 @@ impl PluginManager {
     ) -> (Self, PluginLoadOutcome) {
         let config_dir = config_dir.into();
         let workspace_root = workspace_root.into();
-        let vm = create_lua_vm(budget);
         let mut manager = Self {
             config_dir,
             workspace_root,
             budget_config: budget,
             workspace_trusted: false,
             workspace_plugins_pending: 0,
-            lua: vm.lua,
-            host: vm.host,
-            budget: vm.budget,
             plugins: Vec::new(),
-            commands: Vec::new(),
-            hooks: Vec::new(),
+            state: RefCell::new(RuntimeState::default()),
         };
         let outcome = manager.reload_all();
         (manager, outcome)
@@ -380,7 +781,9 @@ impl PluginManager {
 
     /// Metadata for all currently registered plugin commands.
     pub fn commands(&self) -> Vec<PluginCommandInfo> {
-        self.commands
+        let state = self.state.borrow();
+        state
+            .commands
             .iter()
             .map(|command| command.info.clone())
             .collect()
@@ -388,7 +791,8 @@ impl PluginManager {
 
     /// Whether any plugin registered a hook for `event`.
     pub fn has_hooks_for(&self, event: PluginEvent) -> bool {
-        self.hooks.iter().any(|hook| hook.event == event)
+        let state = self.state.borrow();
+        state.hooks.iter().any(|hook| hook.event == event)
     }
 
     /// Trust the workspace's `.kurode/plugins/*.lua` files and load them.
@@ -400,14 +804,14 @@ impl PluginManager {
     /// Discard all plugin state and reload global plugins plus workspace
     /// plugins when the workspace has been trusted.
     pub fn reload_all(&mut self) -> PluginLoadOutcome {
-        self.commands.clear();
-        self.hooks.clear();
         self.plugins.clear();
         self.workspace_plugins_pending = 0;
-        let vm = create_lua_vm(self.budget_config);
-        self.lua = vm.lua;
-        self.host = vm.host;
-        self.budget = vm.budget;
+        {
+            let mut state = self.state.borrow_mut();
+            state.instances.clear();
+            state.commands.clear();
+            state.hooks.clear();
+        }
 
         let mut outcome = PluginLoadOutcome::default();
         let global = scan_plugin_files(
@@ -465,20 +869,34 @@ impl PluginManager {
 
     /// Execute a plugin command by id, collecting effects and warnings.
     pub fn invoke_command(&self, id: &str, context: &PluginContext) -> PluginRunOutcome {
-        let Some(command) = self.commands.iter().find(|command| command.info.id == id) else {
+        let target = {
+            let state = self.state.borrow();
+            state
+                .commands
+                .iter()
+                .find(|command| command.info.id == id)
+                .map(|command| (command.instance_id, command.info.plugin.clone()))
+        };
+        let Some((instance_id, plugin_name)) = target else {
             return PluginRunOutcome {
                 effects: Vec::new(),
                 warnings: vec![format!("plugin command '{id}' not found")],
             };
         };
-        let Ok(func) = self.lua.registry_value::<Function>(&command.key) else {
-            return PluginRunOutcome {
-                effects: Vec::new(),
-                warnings: vec![format!("plugin command '{id}' is no longer available")],
-            };
+        let request = WorkerRequest::InvokeCommand {
+            command_id: id.to_owned(),
+            context: context.clone(),
         };
-        self.execute_function(&command.info.plugin, &func, None, context)
-            .outcome
+        match self.run_instance_request(instance_id, &plugin_name, request) {
+            Ok(WorkerResponse::Run(reply)) => reply.outcome,
+            Ok(_) => PluginRunOutcome {
+                effects: Vec::new(),
+                warnings: vec![format!(
+                    "plugin '{plugin_name}' returned an unexpected response"
+                )],
+            },
+            Err(failure) => failure.outcome,
+        }
     }
 
     /// Dispatch a lifecycle event to all registered `ide.on` hooks.
@@ -493,210 +911,453 @@ impl PluginManager {
             .saturating_mul(2)
             .max(MIN_EVENT_DURATION_BUDGET);
         let event_started = Instant::now();
-        for hook in self.hooks.iter().filter(|hook| hook.event == event) {
-            let Ok(func) = self.lua.registry_value::<Function>(&hook.key) else {
+        let mut hard_timeout_total = Duration::ZERO;
+        let mut timed_out_instances: HashSet<usize> = HashSet::new();
+        let hooks: Vec<HookEntry> = {
+            let state = self.state.borrow();
+            state
+                .hooks
+                .iter()
+                .filter(|hook| hook.event == event)
+                .cloned()
+                .collect()
+        };
+        for hook in hooks {
+            if timed_out_instances.contains(&hook.instance_id) {
                 continue;
+            }
+            let request = WorkerRequest::InvokeHook {
+                hook_index: hook.hook_index,
+                event,
+                context: context.clone(),
             };
-            let mut payload = None;
-            if let Ok(table) = self.lua.create_table() {
-                let _ = table.set("event", event.lua_name());
-                if let Some(path) = context.path.as_deref() {
-                    let _ = table.set("path", path);
+            match self.run_instance_request(hook.instance_id, &hook.plugin, request) {
+                Ok(WorkerResponse::Run(reply)) => {
+                    let outcome = reply.outcome;
+                    let bytes = effect_bytes(&outcome.effects);
+                    if combined.effects.len().saturating_add(outcome.effects.len())
+                        > MAX_EVENT_EFFECTS
+                    {
+                        combined.warnings.extend(outcome.warnings);
+                        combined.warnings.push(format!(
+                            "plugin '{}' event '{}' effects aborted: event effect count budget exceeded (max {MAX_EVENT_EFFECTS} effects per event)",
+                            hook.plugin,
+                            event.lua_name()
+                        ));
+                        break;
+                    }
+                    if combined_bytes.saturating_add(bytes) > MAX_EVENT_EFFECT_BYTES {
+                        combined.warnings.extend(outcome.warnings);
+                        combined.warnings.push(format!(
+                            "plugin '{}' event '{}' effects aborted: event effect byte budget exceeded (max {MAX_EVENT_EFFECT_BYTES} bytes per event)",
+                            hook.plugin,
+                            event.lua_name()
+                        ));
+                        break;
+                    }
+                    combined_bytes = combined_bytes.saturating_add(bytes);
+                    combined.extend(outcome);
+                    total_instructions = total_instructions.saturating_add(reply.instructions);
+                    let elapsed = event_started.elapsed().saturating_sub(hard_timeout_total);
+                    if total_instructions >= event_max_instructions || elapsed >= event_max_duration
+                    {
+                        let reason = if elapsed >= event_max_duration {
+                            "time limit"
+                        } else {
+                            "instruction limit"
+                        };
+                        combined.warnings.push(format!(
+                            "plugin '{}' event '{}' aborted: event execution budget exceeded ({reason})",
+                            hook.plugin,
+                            event.lua_name()
+                        ));
+                        break;
+                    }
                 }
-                let _ = table.set("diagnostics", context.diagnostics.len() as i64);
-                payload = Some(table);
-            }
-            let execution = self.execute_function(&hook.plugin, &func, payload, context);
-            let outcome = execution.outcome;
-            let bytes = effect_bytes(&outcome.effects);
-            if combined.effects.len().saturating_add(outcome.effects.len()) > MAX_EVENT_EFFECTS {
-                combined.warnings.extend(outcome.warnings);
-                combined.warnings.push(format!(
-                    "plugin '{}' event '{}' effects aborted: event effect count budget exceeded (max {MAX_EVENT_EFFECTS} effects per event)",
-                    hook.plugin,
-                    event.lua_name()
-                ));
-                break;
-            }
-            if combined_bytes.saturating_add(bytes) > MAX_EVENT_EFFECT_BYTES {
-                combined.warnings.extend(outcome.warnings);
-                combined.warnings.push(format!(
-                    "plugin '{}' event '{}' effects aborted: event effect byte budget exceeded (max {MAX_EVENT_EFFECT_BYTES} bytes per event)",
-                    hook.plugin,
-                    event.lua_name()
-                ));
-                break;
-            }
-            combined_bytes = combined_bytes.saturating_add(bytes);
-            combined.extend(outcome);
-            total_instructions = total_instructions.saturating_add(execution.instructions);
-            let elapsed = event_started.elapsed();
-            if total_instructions >= event_max_instructions || elapsed >= event_max_duration {
-                let reason = if elapsed >= event_max_duration {
-                    "time limit"
-                } else {
-                    "instruction limit"
-                };
-                combined.warnings.push(format!(
-                    "plugin '{}' event '{}' aborted: event execution budget exceeded ({reason})",
-                    hook.plugin,
-                    event.lua_name()
-                ));
-                break;
+                Ok(_) => {
+                    combined.warnings.push(format!(
+                        "plugin '{}' event '{}' returned an unexpected response",
+                        hook.plugin,
+                        event.lua_name()
+                    ));
+                }
+                Err(failure) => {
+                    if failure.timed_out {
+                        timed_out_instances.insert(hook.instance_id);
+                        hard_timeout_total = hard_timeout_total.saturating_add(failure.elapsed);
+                    }
+                    combined.extend(failure.outcome);
+                    if failure.timed_out {
+                        continue;
+                    }
+                    let elapsed = event_started.elapsed().saturating_sub(hard_timeout_total);
+                    if elapsed >= event_max_duration {
+                        combined.warnings.push(format!(
+                            "plugin '{}' event '{}' aborted: event execution budget exceeded (time limit)",
+                            hook.plugin,
+                            event.lua_name()
+                        ));
+                        break;
+                    }
+                }
             }
         }
         combined
     }
 
-    fn execute_function(
-        &self,
-        plugin_name: &str,
-        func: &Function,
-        payload: Option<Table>,
-        context: &PluginContext,
-    ) -> FunctionExecution {
-        {
-            let mut host = self.host.borrow_mut();
-            host.context = context.clone();
-            host.clear_effects();
-            host.in_callback = true;
-        }
-        self.budget.borrow_mut().start();
-        let call_result = match payload {
-            Some(payload) => func.call::<()>(payload),
-            None => func.call::<()>(()),
-        };
-        let (triggered, reason, instructions) = {
-            let mut budget = self.budget.borrow_mut();
-            budget.stop();
-            (budget.triggered, budget.reason.clone(), budget.instructions)
-        };
-        let (effects, warnings) = if triggered {
-            let mut host = self.host.borrow_mut();
-            host.in_callback = false;
-            host.clear_effects();
-            let reason = reason.unwrap_or_else(|| "limit".to_owned());
-            (
-                Vec::new(),
-                vec![format!(
-                    "plugin '{plugin_name}' aborted: execution budget exceeded ({reason})"
-                )],
-            )
-        } else if let Err(error) = call_result {
-            let mut host = self.host.borrow_mut();
-            host.in_callback = false;
-            host.clear_effects();
-            (
-                Vec::new(),
-                vec![format!("plugin '{plugin_name}' error: {error}")],
-            )
-        } else {
-            let mut host = self.host.borrow_mut();
-            host.in_callback = false;
-            let effects = std::mem::take(&mut host.effects);
-            host.effect_bytes = 0;
-            (effects, Vec::new())
-        };
-        FunctionExecution {
-            outcome: PluginRunOutcome { effects, warnings },
-            instructions,
-        }
+    fn hard_timeout(&self) -> Duration {
+        self.budget_config
+            .max_duration
+            .saturating_add(HARD_TIMEOUT_MARGIN)
     }
 
     fn load_plugin(
-        &mut self,
+        &self,
         plugin: &ScannedPlugin,
         warnings: &mut Vec<String>,
     ) -> Result<Vec<PluginEffect>, String> {
         let source = read_plugin_source(plugin)?;
-        let env = create_plugin_env(&self.lua).map_err(|error| {
-            format!(
-                "plugin '{}' failed to prepare environment: {error}",
-                plugin.name
-            )
-        })?;
-        {
-            let mut host = self.host.borrow_mut();
-            host.pending_commands.clear();
-            host.pending_hooks.clear();
-            host.pending_warnings.clear();
-            host.clear_effects();
-            host.current_plugin = Some(plugin.name.clone());
-            host.current_scope = Some(plugin.scope);
-            host.in_callback = false;
-        }
-        self.budget.borrow_mut().start();
-        let chunk = self
-            .lua
-            .load(&source)
-            .set_name(format!("@{}", plugin.path.display()))
-            .set_mode(ChunkMode::Text)
-            .set_environment(env);
-        let result = chunk.exec();
-        let (triggered, reason) = {
-            let mut budget = self.budget.borrow_mut();
-            budget.stop();
-            (budget.triggered, budget.reason.clone())
+        let (existing_commands, existing_hooks) = {
+            let state = self.state.borrow();
+            (state.commands.len(), state.hooks.len())
         };
-        let (pending_commands, pending_hooks, pending_warnings, effects) = {
-            let mut host = self.host.borrow_mut();
-            host.current_plugin = None;
-            host.current_scope = None;
-            let effects = std::mem::take(&mut host.effects);
-            host.effect_bytes = 0;
-            (
-                std::mem::take(&mut host.pending_commands),
-                std::mem::take(&mut host.pending_hooks),
-                std::mem::take(&mut host.pending_warnings),
-                effects,
-            )
+        let source_arc: Arc<str> = Arc::from(source.as_str());
+        let worker = spawn_worker(self.budget_config);
+        let request = LoadRequest {
+            source,
+            path: plugin.path.clone(),
+            name: plugin.name.clone(),
+            scope: plugin.scope,
+            existing_commands,
+            existing_hooks,
         };
-        warnings.extend(pending_warnings);
-        if let Err(error) = result {
-            if triggered {
-                let reason = reason.unwrap_or_else(|| "limit".to_owned());
+        let reply = match exchange(&worker, WorkerRequest::Load(request), self.hard_timeout()) {
+            Ok(WorkerResponse::Load(reply)) => reply,
+            Ok(_) => {
                 return Err(format!(
-                    "plugin '{}' aborted: execution budget exceeded ({reason})",
+                    "plugin '{}' failed: unexpected worker response",
                     plugin.name
                 ));
             }
-            return Err(format!("plugin '{}' failed: {error}", plugin.name));
+            Err(CallFailure::Timeout) => {
+                return Err(format!(
+                    "plugin '{}' aborted: execution hard timeout",
+                    plugin.name
+                ));
+            }
+            Err(CallFailure::Disconnected) => {
+                return Err(format!(
+                    "plugin '{}' failed: plugin worker terminated",
+                    plugin.name
+                ));
+            }
+        };
+        warnings.extend(reply.warnings);
+        if let Some(error) = reply.error {
+            return Err(error);
         }
-        for pending in pending_commands {
-            if let Some(existing) = self
+        let mut state = self.state.borrow_mut();
+        let instance_id = state.instances.len();
+        for info in reply.commands {
+            if let Some(existing_index) = state
                 .commands
                 .iter()
-                .find(|command| command.info.id == pending.info.id)
+                .position(|command| command.info.id == info.id)
             {
-                if existing.info.plugin != pending.info.plugin || existing.scope != pending.scope {
+                if state.commands[existing_index].info.plugin != info.plugin
+                    || state.commands[existing_index].scope != plugin.scope
+                {
                     warnings.push(format!(
                         "plugin '{}' command '{}' conflicts with plugin '{}'; ignored",
-                        plugin.name, pending.info.id, existing.info.plugin
+                        plugin.name, info.id, state.commands[existing_index].info.plugin
                     ));
                     continue;
                 }
-                self.commands
-                    .retain(|command| command.info.id != pending.info.id);
+                state.commands.remove(existing_index);
             }
-            self.commands.push(RegisteredCommand {
-                info: pending.info,
-                scope: pending.scope,
-                key: pending.key,
+            state.commands.push(CommandEntry {
+                info,
+                scope: plugin.scope,
+                instance_id,
             });
         }
-        for pending in pending_hooks {
-            self.hooks.push(RegisteredHook {
-                event: pending.event,
+        for (hook_index, event) in reply.hooks.into_iter().enumerate() {
+            state.hooks.push(HookEntry {
+                event,
                 plugin: plugin.name.clone(),
-                key: pending.key,
+                instance_id,
+                hook_index,
             });
         }
-        {
-            let mut host = self.host.borrow_mut();
-            host.registered_commands = self.commands.len();
-            host.registered_hooks = self.hooks.len();
+        state.instances.push(PluginInstance {
+            name: plugin.name.clone(),
+            path: plugin.path.clone(),
+            scope: plugin.scope,
+            source: source_arc,
+            baseline_commands: existing_commands,
+            baseline_hooks: existing_hooks,
+            worker: Some(worker),
+            status: InstanceStatus::Ready,
+        });
+        drop(state);
+        Ok(reply.effects)
+    }
+
+    fn send_request(
+        &self,
+        instance_id: usize,
+        request: WorkerRequest,
+    ) -> Result<Arc<Mutex<Receiver<WorkerResponse>>>, SendError> {
+        let state = self.state.borrow();
+        let Some(instance) = state.instances.get(instance_id) else {
+            return Err(SendError::Disconnected);
+        };
+        if let InstanceStatus::Failed(reason) = &instance.status {
+            return Err(SendError::Unavailable(reason.clone()));
         }
-        Ok(effects)
+        let Some(worker) = &instance.worker else {
+            return Err(SendError::Disconnected);
+        };
+        worker
+            .tx
+            .send(request)
+            .map_err(|_| SendError::Disconnected)?;
+        Ok(worker.rx.clone())
+    }
+
+    fn run_instance_request(
+        &self,
+        instance_id: usize,
+        plugin_name: &str,
+        request: WorkerRequest,
+    ) -> Result<WorkerResponse, FailureInfo> {
+        let rx = match self.send_request(instance_id, request) {
+            Ok(rx) => rx,
+            Err(SendError::Unavailable(reason)) => {
+                return Err(FailureInfo {
+                    outcome: PluginRunOutcome {
+                        effects: Vec::new(),
+                        warnings: vec![format!("plugin '{plugin_name}' unavailable: {reason}")],
+                    },
+                    elapsed: Duration::ZERO,
+                    timed_out: false,
+                });
+            }
+            Err(SendError::Disconnected) => {
+                return Err(self.handle_call_failure(
+                    instance_id,
+                    plugin_name,
+                    CallFailure::Disconnected,
+                    Duration::ZERO,
+                ));
+            }
+        };
+        let started = Instant::now();
+        let timeout = self.hard_timeout();
+        let received = {
+            let receiver = rx.lock().unwrap_or_else(|poison| poison.into_inner());
+            receiver.recv_timeout(timeout)
+        };
+        match received {
+            Ok(response) => Ok(response),
+            Err(RecvTimeoutError::Timeout) => Err(self.handle_call_failure(
+                instance_id,
+                plugin_name,
+                CallFailure::Timeout,
+                started.elapsed(),
+            )),
+            Err(RecvTimeoutError::Disconnected) => Err(self.handle_call_failure(
+                instance_id,
+                plugin_name,
+                CallFailure::Disconnected,
+                started.elapsed(),
+            )),
+        }
+    }
+
+    fn handle_call_failure(
+        &self,
+        instance_id: usize,
+        plugin_name: &str,
+        failure: CallFailure,
+        elapsed: Duration,
+    ) -> FailureInfo {
+        let message = match failure {
+            CallFailure::Timeout => {
+                format!("plugin '{plugin_name}' aborted: execution hard timeout")
+            }
+            CallFailure::Disconnected => {
+                format!("plugin '{plugin_name}' aborted: plugin worker terminated")
+            }
+        };
+        self.rebuild_instance(instance_id);
+        FailureInfo {
+            outcome: PluginRunOutcome {
+                effects: Vec::new(),
+                warnings: vec![message],
+            },
+            elapsed,
+            timed_out: true,
+        }
+    }
+
+    fn rebuild_instance(&self, instance_id: usize) {
+        let (name, path, scope, source, baseline_commands, baseline_hooks, old_worker) = {
+            let mut state = self.state.borrow_mut();
+            let Some(instance) = state.instances.get_mut(instance_id) else {
+                return;
+            };
+            let old_worker = instance.worker.take();
+            (
+                instance.name.clone(),
+                instance.path.clone(),
+                instance.scope,
+                instance.source.clone(),
+                instance.baseline_commands,
+                instance.baseline_hooks,
+                old_worker,
+            )
+        };
+        drop(old_worker);
+        let worker = spawn_worker(self.budget_config);
+        let request = LoadRequest {
+            source: source.to_string(),
+            path,
+            name: name.clone(),
+            scope,
+            existing_commands: baseline_commands,
+            existing_hooks: baseline_hooks,
+        };
+        match exchange(&worker, WorkerRequest::Load(request), self.hard_timeout()) {
+            Ok(WorkerResponse::Load(reply)) => {
+                if let Some(error) = reply.error {
+                    self.mark_failed(instance_id, error);
+                    return;
+                }
+                let mut state = self.state.borrow_mut();
+                reconcile_metadata(
+                    &mut state,
+                    instance_id,
+                    &name,
+                    scope,
+                    reply.commands,
+                    reply.hooks,
+                );
+                if let Some(instance) = state.instances.get_mut(instance_id) {
+                    instance.worker = Some(worker);
+                    instance.status = InstanceStatus::Ready;
+                }
+            }
+            Ok(_) => {
+                self.mark_failed(
+                    instance_id,
+                    "rebuild returned unexpected response".to_owned(),
+                );
+            }
+            Err(CallFailure::Timeout) => {
+                self.mark_failed(instance_id, "rebuild hard timeout".to_owned());
+            }
+            Err(CallFailure::Disconnected) => {
+                self.mark_failed(instance_id, "rebuild worker terminated".to_owned());
+            }
+        }
+    }
+
+    fn mark_failed(&self, instance_id: usize, reason: String) {
+        let mut state = self.state.borrow_mut();
+        if let Some(instance) = state.instances.get_mut(instance_id) {
+            instance.worker = None;
+            instance.status = InstanceStatus::Failed(reason);
+        }
+    }
+}
+
+fn reconcile_metadata(
+    state: &mut RuntimeState,
+    instance_id: usize,
+    plugin_name: &str,
+    scope: PluginScope,
+    commands: Vec<PluginCommandInfo>,
+    hooks: Vec<PluginEvent>,
+) {
+    let commands_match = {
+        let old: Vec<&PluginCommandInfo> = state
+            .commands
+            .iter()
+            .filter(|command| command.instance_id == instance_id)
+            .map(|command| &command.info)
+            .collect();
+        old.len() == commands.len()
+            && old
+                .iter()
+                .zip(commands.iter())
+                .all(|(left, right)| *left == right)
+    };
+    if !commands_match {
+        let insert_at = state
+            .commands
+            .iter()
+            .position(|command| command.instance_id == instance_id)
+            .unwrap_or(state.commands.len());
+        state
+            .commands
+            .retain(|command| command.instance_id != instance_id);
+        let mut position = insert_at.min(state.commands.len());
+        for info in commands {
+            if let Some(existing_index) = state
+                .commands
+                .iter()
+                .position(|command| command.info.id == info.id)
+            {
+                if state.commands[existing_index].info.plugin != info.plugin
+                    || state.commands[existing_index].scope != scope
+                {
+                    continue;
+                }
+                state.commands.remove(existing_index);
+                if existing_index < position {
+                    position -= 1;
+                }
+            }
+            let index = position.min(state.commands.len());
+            state.commands.insert(
+                index,
+                CommandEntry {
+                    info,
+                    scope,
+                    instance_id,
+                },
+            );
+            position = index + 1;
+        }
+    }
+    let old_hooks: Vec<PluginEvent> = state
+        .hooks
+        .iter()
+        .filter(|hook| hook.instance_id == instance_id)
+        .map(|hook| hook.event)
+        .collect();
+    if old_hooks != hooks {
+        let insert_at = state
+            .hooks
+            .iter()
+            .position(|hook| hook.instance_id == instance_id)
+            .unwrap_or(state.hooks.len());
+        state.hooks.retain(|hook| hook.instance_id != instance_id);
+        let mut position = insert_at.min(state.hooks.len());
+        for (hook_index, event) in hooks.into_iter().enumerate() {
+            let index = position.min(state.hooks.len());
+            state.hooks.insert(
+                index,
+                HookEntry {
+                    event,
+                    plugin: plugin_name.to_owned(),
+                    instance_id,
+                    hook_index,
+                },
+            );
+            position = index + 1;
+        }
     }
 }
 
@@ -819,6 +1480,8 @@ fn create_lua_vm(budget_config: PluginBudget) -> LuaVm {
     let budget = Rc::new(RefCell::new(BudgetState::new(budget_config)));
     install_api(&lua, &host).expect("failed to install ide Lua API");
     install_error_barriers(&lua, &budget).expect("failed to install plugin error barriers");
+    #[cfg(test)]
+    install_test_helpers(&lua).expect("failed to install plugin test helpers");
     let hook_budget = budget.clone();
     lua.set_global_hook(
         HookTriggers::new().every_nth_instruction(HOOK_INSTRUCTION_INTERVAL),
@@ -851,7 +1514,72 @@ fn create_lua_vm(budget_config: PluginBudget) -> LuaVm {
         },
     )
     .expect("failed to install Lua execution hook");
+    freeze_stdlib_tables(&lua).expect("failed to install read-only standard library tables");
     LuaVm { lua, host, budget }
+}
+
+#[cfg(test)]
+fn install_test_helpers(lua: &Lua) -> LuaResult<()> {
+    let globals = lua.globals();
+    globals.set(
+        "__kurode_test_block",
+        lua.create_function(|_, millis: u64| -> LuaResult<()> {
+            std::thread::sleep(Duration::from_millis(millis.min(2_000)));
+            Ok(())
+        })?,
+    )?;
+    Ok(())
+}
+
+fn freeze_stdlib_tables(lua: &Lua) -> LuaResult<()> {
+    let globals = lua.globals();
+    let mut string_metatable = match lua.load("return getmetatable('')").eval::<Value>() {
+        Ok(Value::Table(table)) => Some(table),
+        _ => None,
+    };
+    for name in ["string", "table", "coroutine", "math", "utf8"] {
+        let Ok(backing) = globals.get::<Table>(name) else {
+            continue;
+        };
+        let proxy = readonly_stdlib_table(lua, &backing, name)?;
+        globals.set(name, proxy.clone())?;
+        if name == "string"
+            && let Some(meta) = string_metatable.take()
+        {
+            meta.set("__index", proxy)?;
+            meta.set("__metatable", "protected")?;
+        }
+    }
+    Ok(())
+}
+
+fn readonly_stdlib_table(lua: &Lua, backing: &Table, name: &'static str) -> LuaResult<Table> {
+    let proxy = lua.create_table()?;
+    let meta = lua.create_table()?;
+    meta.set("__index", backing.clone())?;
+    meta.set("__metatable", "protected")?;
+    meta.set(
+        "__newindex",
+        lua.create_function(
+            move |_, (_table, _key, _value): (Table, Value, Value)| -> LuaResult<()> {
+                Err(mlua::Error::RuntimeError(format!(
+                    "attempt to modify read-only '{name}' library table"
+                )))
+            },
+        )?,
+    )?;
+    let pairs_backing = backing.clone();
+    meta.set(
+        "__pairs",
+        lua.create_function(
+            move |lua, _: Table| -> LuaResult<(Function, Table, Value)> {
+                let next = lua.globals().get::<Function>("next")?;
+                Ok((next, pairs_backing.clone(), Value::Nil))
+            },
+        )?,
+    )?;
+    proxy.set_metatable(Some(meta))?;
+    Ok(proxy)
 }
 
 fn install_error_barriers(lua: &Lua, budget: &Rc<RefCell<BudgetState>>) -> LuaResult<()> {
@@ -935,7 +1663,7 @@ fn install_api(lua: &Lua, host: &Rc<RefCell<HostState>>) -> LuaResult<()> {
                 .filter(|title| !title.trim().is_empty())
                 .unwrap_or_else(|| id.clone());
             let keybinding = read_keybinding(&opts)?;
-            let (plugin, scope, in_callback) = {
+            let (plugin, in_callback) = {
                 let host = host_reg.borrow();
                 if host.in_callback || host.current_plugin.is_none() {
                     return Err(mlua::Error::RuntimeError(
@@ -945,7 +1673,6 @@ fn install_api(lua: &Lua, host: &Rc<RefCell<HostState>>) -> LuaResult<()> {
                 }
                 (
                     host.current_plugin.clone().unwrap_or_default(),
-                    host.current_scope.unwrap_or(PluginScope::Global),
                     host.in_callback,
                 )
             };
@@ -977,7 +1704,6 @@ fn install_api(lua: &Lua, host: &Rc<RefCell<HostState>>) -> LuaResult<()> {
                     keybinding,
                     plugin,
                 },
-                scope,
                 key,
             });
             Ok(())
@@ -2898,6 +3624,237 @@ mod tests {
                 level: PluginNotifyLevel::Info,
                 message: "7|9|a_b_c|ab,ab,ab".to_owned(),
             }]
+        );
+    }
+
+    #[test]
+    fn standard_library_tables_are_read_only_and_isolated_per_plugin() {
+        let temp = tempfile::tempdir().unwrap();
+        let config = temp.path().join("config");
+        let workspace = temp.path().join("workspace");
+        fs::create_dir_all(config.join("plugins")).unwrap();
+        fs::create_dir_all(&workspace).unwrap();
+        fs::write(
+            config.join("plugins/a_readonly.lua"),
+            r#"
+            local function denied(fn)
+                return not pcall(fn)
+            end
+            assert(denied(function() string.foo = "x" end))
+            assert(denied(function() table.insert = function() end end))
+            assert(denied(function() math.random = function() end end))
+            assert(denied(function() utf8.char = function() end end))
+            assert(denied(function() coroutine.create = function() end end))
+            assert(denied(function() string.rep = function() end end))
+            assert(denied(function() rawset(string, "foo", 1) end))
+            assert(denied(function() setmetatable(string, {}) end))
+            assert(string.foo == nil)
+            assert(rawset == nil)
+
+            ide.register_command({ id = "ro.check", title = "RO" }, function()
+                local found_s, found_e = string.find("hello", "ell")
+                local method_ok = ("abc"):upper() == "ABC"
+                local concat = table.concat({ "a", "b" }, ",")
+                local list = { "x" }
+                table.insert(list, "y")
+                local math_ok = math.max(2, 3) == 3
+                local utf8_ok = utf8.len("abc") == 3
+                local co = coroutine.create(function() return 42 end)
+                local ok_co, val = coroutine.resume(co)
+                ide.ui.notify(string.format(
+                    "%d|%d|%s|%s|%s|%s|%s|%s|%s",
+                    found_s, found_e, tostring(method_ok), concat,
+                    table.concat(list, ","), tostring(math_ok),
+                    tostring(utf8_ok), tostring(ok_co), tostring(val)), "info")
+            end)
+            "#,
+        )
+        .unwrap();
+        fs::write(
+            config.join("plugins/b_other.lua"),
+            r#"
+            ide.register_command({ id = "ro.other", title = "Other" }, function()
+                local ok_write = pcall(function() string.bar = "y" end)
+                ide.ui.notify(
+                    tostring(string.foo) .. "|" .. tostring(string.bar) .. "|"
+                        .. tostring(ok_write) .. "|" .. type(string.find) .. "|"
+                        .. type(table.insert),
+                    "info")
+            end)
+            "#,
+        )
+        .unwrap();
+
+        let (manager, outcome) = PluginManager::new(&config, &workspace);
+        assert_eq!(outcome.loaded, 2, "{:?}", outcome.warnings);
+        let checked = manager.invoke_command("ro.check", &context());
+        assert!(checked.warnings.is_empty(), "{:?}", checked.warnings);
+        assert_eq!(
+            checked.effects,
+            vec![PluginEffect::Notify {
+                level: PluginNotifyLevel::Info,
+                message: "2|4|true|a,b|x,y|true|true|true|42".to_owned(),
+            }]
+        );
+        let other = manager.invoke_command("ro.other", &context());
+        assert!(other.warnings.is_empty(), "{:?}", other.warnings);
+        assert_eq!(
+            other.effects,
+            vec![PluginEffect::Notify {
+                level: PluginNotifyLevel::Info,
+                message: "nil|nil|false|function|function".to_owned(),
+            }]
+        );
+    }
+
+    #[test]
+    fn blocking_c_function_hits_hard_timeout_rebuilds_and_keeps_metadata_consistent() {
+        let temp = tempfile::tempdir().unwrap();
+        let config = temp.path().join("config");
+        let workspace = temp.path().join("workspace");
+        fs::create_dir_all(config.join("plugins")).unwrap();
+        fs::create_dir_all(&workspace).unwrap();
+        fs::write(
+            config.join("plugins/a_stuck.lua"),
+            r#"
+            ide.register_command({ id = "stuck.run", title = "Stuck" }, function()
+                __kurode_test_block(700)
+                ide.ui.notify("late", "info")
+            end)
+            ide.register_command({ id = "stuck.ok", title = "Stuck OK" }, function()
+                ide.ui.notify("recovered", "info")
+            end)
+            ide.on("on_save", function()
+                __kurode_test_block(700)
+            end)
+            "#,
+        )
+        .unwrap();
+        fs::write(
+            config.join("plugins/b_good.lua"),
+            r#"
+            ide.register_command({ id = "good.cmd", title = "Good" }, function()
+                ide.ui.notify("good", "info")
+            end)
+            ide.on("on_save", function()
+                ide.ui.notify("good-hook", "info")
+            end)
+            "#,
+        )
+        .unwrap();
+        let budget = PluginBudget {
+            max_instructions: u64::MAX,
+            max_duration: Duration::from_millis(10),
+        };
+        let (mut manager, outcome) = PluginManager::with_budget(&config, &workspace, budget);
+        assert_eq!(outcome.loaded, 2, "{:?}", outcome.warnings);
+        assert_eq!(manager.commands().len(), 3);
+        assert!(manager.has_hooks_for(PluginEvent::Save));
+
+        let start = Instant::now();
+        let stuck = manager.invoke_command("stuck.run", &context());
+        assert!(
+            start.elapsed() < Duration::from_millis(450),
+            "hard timeout took too long: {:?}",
+            start.elapsed()
+        );
+        assert!(stuck.effects.is_empty(), "{:?}", stuck.effects);
+        assert!(
+            stuck
+                .warnings
+                .iter()
+                .any(|warning| warning.contains("execution hard timeout")),
+            "{:?}",
+            stuck.warnings
+        );
+
+        assert_eq!(manager.commands().len(), 3);
+        assert!(manager.has_hooks_for(PluginEvent::Save));
+        let good_start = Instant::now();
+        let good = manager.invoke_command("good.cmd", &context());
+        assert!(good_start.elapsed() < Duration::from_millis(100));
+        assert_eq!(
+            good.effects,
+            vec![PluginEffect::Notify {
+                level: PluginNotifyLevel::Info,
+                message: "good".to_owned(),
+            }]
+        );
+        let rebuilt = manager.invoke_command("stuck.ok", &context());
+        assert!(rebuilt.warnings.is_empty(), "{:?}", rebuilt.warnings);
+        assert_eq!(
+            rebuilt.effects,
+            vec![PluginEffect::Notify {
+                level: PluginNotifyLevel::Info,
+                message: "recovered".to_owned(),
+            }]
+        );
+
+        let dispatch_start = Instant::now();
+        let saved = manager.dispatch_event(PluginEvent::Save, &context());
+        assert!(
+            dispatch_start.elapsed() < Duration::from_millis(700),
+            "event dispatch hard timeout took too long: {:?}",
+            dispatch_start.elapsed()
+        );
+        assert!(
+            saved
+                .warnings
+                .iter()
+                .any(|warning| warning.contains("execution hard timeout")),
+            "{:?}",
+            saved.warnings
+        );
+        assert!(
+            saved.effects.iter().any(|effect| matches!(
+                effect,
+                PluginEffect::Notify { message, .. } if message == "good-hook"
+            )),
+            "{:?}",
+            saved.effects
+        );
+        assert_eq!(manager.commands().len(), 3);
+        assert!(manager.has_hooks_for(PluginEvent::Save));
+
+        let reloaded = manager.reload_all();
+        assert_eq!(reloaded.loaded, 2, "{:?}", reloaded.warnings);
+        assert_eq!(manager.commands().len(), 3);
+        assert!(manager.has_hooks_for(PluginEvent::Save));
+    }
+
+    #[test]
+    fn blocking_top_level_chunk_is_aborted_by_load_hard_timeout() {
+        let temp = tempfile::tempdir().unwrap();
+        let config = temp.path().join("config");
+        let workspace = temp.path().join("workspace");
+        fs::create_dir_all(config.join("plugins")).unwrap();
+        fs::create_dir_all(&workspace).unwrap();
+        fs::write(
+            config.join("plugins/slow_load.lua"),
+            "__kurode_test_block(700)\nide.register_command({ id = \"slow.cmd\", title = \"Slow\" }, function() end)\n",
+        )
+        .unwrap();
+        let budget = PluginBudget {
+            max_instructions: u64::MAX,
+            max_duration: Duration::from_millis(10),
+        };
+        let start = Instant::now();
+        let (manager, outcome) = PluginManager::with_budget(&config, &workspace, budget);
+        assert!(
+            start.elapsed() < Duration::from_millis(450),
+            "load hard timeout took too long: {:?}",
+            start.elapsed()
+        );
+        assert_eq!(outcome.loaded, 0);
+        assert_eq!(outcome.failed, 1);
+        assert!(manager.commands().is_empty());
+        assert!(
+            outcome
+                .warnings
+                .iter()
+                .any(|warning| warning.contains("execution hard timeout")),
+            "{:?}",
+            outcome.warnings
         );
     }
 }
