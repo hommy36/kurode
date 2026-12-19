@@ -52,8 +52,8 @@ impl Language {
             "ts" | "tsx" | "mts" | "cts" => Self::TypeScript,
             "js" | "jsx" | "mjs" | "cjs" => Self::JavaScript,
             "py" | "pyi" | "pyw" => Self::Python,
-            "c" | "h" => Self::C,
-            "cc" | "cpp" | "cxx" | "hpp" | "hh" | "hxx" => Self::Cpp,
+            "c" => Self::C,
+            "h" | "cc" | "cpp" | "cxx" | "hpp" | "hh" | "hxx" | "inl" => Self::Cpp,
             "md" | "markdown" | "mdx" => Self::Markdown,
             "json" | "jsonc" => Self::Json,
             "toml" => Self::Toml,
@@ -110,6 +110,9 @@ pub struct Document {
     /// that exact state/revision pair, so editing and undoing back to the saved
     /// state (which advances `revision`) becomes clean again.
     dirty_override: Option<(u64, u64)>,
+    /// Resolved header context for `.h` files: a header with a sibling C
+    /// source and no sibling C++ source belongs to C rather than C++.
+    language_override: Option<Language>,
 }
 
 impl Document {
@@ -129,6 +132,7 @@ impl Document {
             line_ending,
             saved_state_id,
             dirty_override: None,
+            language_override: None,
         }
     }
 
@@ -144,12 +148,14 @@ impl Document {
         let (normalized, line_ending) = normalize_newlines(&text);
         let buffer = TextBuffer::from_text(&normalized);
         let saved_state_id = buffer.state_id();
+        let language_override = header_language_override(&path);
         Ok(Self {
             path: Some(path),
             buffer,
             line_ending,
             saved_state_id,
             dirty_override: None,
+            language_override,
         })
     }
 
@@ -158,6 +164,7 @@ impl Document {
     }
 
     pub fn set_path(&mut self, path: Option<PathBuf>) {
+        self.language_override = path.as_deref().and_then(header_language_override);
         self.path = path;
     }
 
@@ -170,6 +177,9 @@ impl Document {
     }
 
     pub fn language(&self) -> Language {
+        if let Some(language) = self.language_override {
+            return language;
+        }
         self.path
             .as_deref()
             .map(Language::from_path)
@@ -239,6 +249,7 @@ impl Document {
         self.line_ending = line_ending;
         self.saved_state_id = self.buffer.state_id();
         self.dirty_override = None;
+        self.language_override = self.path.as_deref().and_then(header_language_override);
     }
 
     /// Synchronize content, line ending and dirty state from another document
@@ -283,7 +294,7 @@ impl Document {
     pub fn save_as(&mut self, path: impl AsRef<Path>) -> Result<(), DocumentError> {
         let path = path.as_ref().to_path_buf();
         self.write_to(&path)?;
-        self.path = Some(path);
+        self.set_path(Some(path));
         Ok(())
     }
 
@@ -303,6 +314,44 @@ impl Document {
         self.dirty_override = None;
         Ok(())
     }
+}
+
+/// Determine the header language context from sibling source files for a
+/// `.h` document. A header with a sibling C source and no sibling C++ source
+/// is treated as C; every other case keeps the default C++ mapping.
+fn header_language_override(path: &Path) -> Option<Language> {
+    let is_header = path
+        .extension()
+        .and_then(|extension| extension.to_str())
+        .is_some_and(|extension| extension.eq_ignore_ascii_case("h"));
+    if !is_header {
+        return None;
+    }
+    let parent = path.parent()?;
+    let stem = path.file_stem()?;
+    let dir = if parent.as_os_str().is_empty() {
+        Path::new(".")
+    } else {
+        parent
+    };
+    let entries: Vec<_> = fs::read_dir(dir)
+        .ok()?
+        .filter_map(|entry| entry.ok())
+        .map(|entry| entry.file_name())
+        .collect();
+    let sibling_is_file = |extension: &str| {
+        let mut name = stem.to_os_string();
+        name.push(extension);
+        entries.iter().any(|entry| entry == &name)
+            && fs::metadata(dir.join(&name))
+                .map(|metadata| metadata.is_file())
+                .unwrap_or(false)
+    };
+    let has_c_source = sibling_is_file(".c");
+    let has_cpp_source = [".cpp", ".cc", ".cxx", ".C", ".CPP", ".CC", ".CXX"]
+        .iter()
+        .any(|extension| sibling_is_file(extension));
+    (has_c_source && !has_cpp_source).then_some(Language::C)
 }
 
 /// Normalize CRLF and lone CR line endings to LF for internal editing.
@@ -411,7 +460,10 @@ mod tests {
             ("a.jsx", Language::JavaScript),
             ("a.py", Language::Python),
             ("a.c", Language::C),
+            ("a.h", Language::Cpp),
             ("a.cpp", Language::Cpp),
+            ("a.hpp", Language::Cpp),
+            ("a.inl", Language::Cpp),
             ("a.md", Language::Markdown),
             ("a.json", Language::Json),
             ("a.toml", Language::Toml),
@@ -420,6 +472,159 @@ mod tests {
         for (name, expected) in cases {
             assert_eq!(Language::from_path(Path::new(name)), expected, "{name}");
         }
+    }
+
+    #[test]
+    fn header_language_uses_sibling_sources() {
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path();
+
+        let lone_header = dir.join("lone.h");
+        fs::write(&lone_header, "").unwrap();
+        assert_eq!(
+            Document::open(&lone_header).unwrap().language(),
+            Language::Cpp
+        );
+
+        let c_header = dir.join("c_only.h");
+        let c_source = dir.join("c_only.c");
+        fs::write(&c_header, "").unwrap();
+        fs::write(&c_source, "").unwrap();
+        assert_eq!(Document::open(&c_header).unwrap().language(), Language::C);
+        assert_eq!(Document::open(&c_source).unwrap().language(), Language::C);
+
+        let mixed_header = dir.join("mixed.h");
+        fs::write(&mixed_header, "").unwrap();
+        fs::write(dir.join("mixed.c"), "").unwrap();
+        fs::write(dir.join("mixed.cpp"), "").unwrap();
+        assert_eq!(
+            Document::open(&mixed_header).unwrap().language(),
+            Language::Cpp
+        );
+
+        let cc_header = dir.join("cc_only.h");
+        fs::write(&cc_header, "").unwrap();
+        fs::write(dir.join("cc_only.c"), "").unwrap();
+        fs::write(dir.join("cc_only.cc"), "").unwrap();
+        assert_eq!(
+            Document::open(&cc_header).unwrap().language(),
+            Language::Cpp
+        );
+
+        let dir_header = dir.join("dir_only.h");
+        fs::write(&dir_header, "").unwrap();
+        fs::create_dir(dir.join("dir_only.c")).unwrap();
+        assert_eq!(
+            Document::open(&dir_header).unwrap().language(),
+            Language::Cpp,
+            "a directory named like a C source must not override the header"
+        );
+
+        #[cfg(unix)]
+        {
+            let upper_header = dir.join("upper.h");
+            fs::write(&upper_header, "").unwrap();
+            fs::write(dir.join("upper.C"), "").unwrap();
+            assert_eq!(
+                Document::open(&upper_header).unwrap().language(),
+                Language::Cpp,
+                "an uppercase .C sibling is a C++ source"
+            );
+
+            let upper_mixed_header = dir.join("upper_mixed.h");
+            fs::write(&upper_mixed_header, "").unwrap();
+            fs::write(dir.join("upper_mixed.c"), "").unwrap();
+            fs::write(dir.join("upper_mixed.C"), "").unwrap();
+            assert_eq!(
+                Document::open(&upper_mixed_header).unwrap().language(),
+                Language::Cpp,
+                "a .C sibling must not leave a .c sibling classified as C"
+            );
+        }
+    }
+
+    #[test]
+    fn set_path_and_save_as_recompute_header_language_override() {
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path();
+        let header = dir.join("foo.h");
+        fs::write(&header, "").unwrap();
+        fs::write(dir.join("foo.c"), "").unwrap();
+        let mut document = Document::open(&header).unwrap();
+        assert_eq!(document.language(), Language::C);
+
+        document.set_path(Some(dir.join("bar.cpp")));
+        assert_eq!(document.language(), Language::Cpp);
+
+        document.set_path(Some(dir.join("other.h")));
+        assert_eq!(document.language(), Language::Cpp);
+
+        // A new `.h` path with a C sibling becomes C, and with a C++ sibling
+        // (even alongside a C source) stays C++.
+        fs::write(dir.join("sibling_c.c"), "").unwrap();
+        fs::write(dir.join("sibling_cpp.cpp"), "").unwrap();
+        fs::write(dir.join("sibling_both.c"), "").unwrap();
+        fs::write(dir.join("sibling_both.cpp"), "").unwrap();
+        document.set_path(Some(dir.join("sibling_c.h")));
+        assert_eq!(document.language(), Language::C);
+        document.set_path(Some(dir.join("sibling_cpp.h")));
+        assert_eq!(document.language(), Language::Cpp);
+        document.set_path(Some(dir.join("sibling_both.h")));
+        assert_eq!(document.language(), Language::Cpp);
+
+        // Other extensions follow the static extension mapping again.
+        document.set_path(Some(dir.join("main.rs")));
+        assert_eq!(document.language(), Language::Rust);
+
+        document.set_path(None);
+        assert_eq!(document.language(), Language::PlainText);
+
+        let opening_another = dir.join("another.h");
+        fs::write(&opening_another, "int g(void);\n").unwrap();
+        fs::write(dir.join("another.c"), "int g(void) { return 0; }\n").unwrap();
+        let mut saved = Document::open(&opening_another).unwrap();
+        assert_eq!(saved.language(), Language::C);
+        let saved_as = dir.join("saved.cpp");
+        saved.save_as(&saved_as).unwrap();
+        assert_eq!(saved.language(), Language::Cpp);
+
+        let mut saved_header = Document::untitled();
+        saved_header.save_as(dir.join("sibling_c.h")).unwrap();
+        assert_eq!(saved_header.language(), Language::C);
+        saved_header.save_as(dir.join("sibling_cpp.h")).unwrap();
+        assert_eq!(saved_header.language(), Language::Cpp);
+        saved_header.save_as(dir.join("sibling_both.h")).unwrap();
+        assert_eq!(saved_header.language(), Language::Cpp);
+        saved_header.save_as(dir.join("saved.md")).unwrap();
+        assert_eq!(saved_header.language(), Language::Markdown);
+    }
+
+    #[test]
+    fn header_language_override_refreshes_on_replace_and_reload() {
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path();
+        let header = dir.join("live.h");
+        let c_source = dir.join("live.c");
+        fs::write(&header, "int f(void);\n").unwrap();
+
+        let mut document = Document::open(&header).unwrap();
+        assert_eq!(document.language(), Language::Cpp);
+
+        fs::write(&c_source, "int f(void) { return 0; }\n").unwrap();
+        document.replace_normalized_clean("int f(void);\n", LineEnding::Lf);
+        assert_eq!(document.language(), Language::C);
+
+        fs::remove_file(&c_source).unwrap();
+        document.reload_from_disk().unwrap();
+        assert_eq!(document.language(), Language::Cpp);
+
+        fs::write(&c_source, "int f(void) { return 0; }\n").unwrap();
+        document.reload_from_disk().unwrap();
+        assert_eq!(document.language(), Language::C);
+
+        fs::write(dir.join("live.cpp"), "").unwrap();
+        document.reload_from_disk().unwrap();
+        assert_eq!(document.language(), Language::Cpp);
     }
 
     #[test]

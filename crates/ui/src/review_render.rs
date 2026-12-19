@@ -12,8 +12,8 @@ use ratatui::style::{Color, Modifier, Style};
 use unicode_width::UnicodeWidthStr;
 
 use crate::render::{
-    ConflictView, DiagnosticView, DiffLayout, DiffPaneView, EditorTabView, HitMap, HitTarget,
-    ReviewView, View, best_diagnostics_by_line, cursor_cell_x, draw_gutter_diagnostic,
+    ConflictView, DiagnosticView, DiffLayout, DiffPaneKind, DiffPaneView, EditorTabView, HitMap,
+    HitTarget, ReviewView, View, best_diagnostics_by_line, cursor_cell_x, draw_gutter_diagnostic,
     draw_line_diagnostic_summary, draw_styled_text, draw_text, fill, render_document_line,
     render_scrollbar, truncate_display, visual_units,
 };
@@ -225,22 +225,127 @@ fn render_diff_header(
     });
     let count = pane.file_review.hunks.len();
     let selected = pane.selected_hunk.min(count.saturating_sub(1));
+    let (prefix, side_labels, diff_stats) = match pane.kind {
+        DiffPaneKind::Review => ("Diff", String::new(), String::new()),
+        DiffPaneKind::Git {
+            old_label,
+            new_label,
+        } => {
+            let stats = if pane.file_review.hunks.is_empty() {
+                String::new()
+            } else {
+                let additions: usize = pane
+                    .file_review
+                    .hunks
+                    .iter()
+                    .map(|hunk| hunk.new_lines.len())
+                    .sum();
+                let deletions: usize = pane
+                    .file_review
+                    .hunks
+                    .iter()
+                    .map(|hunk| hunk.old_lines.len())
+                    .sum();
+                format!(" +{additions} −{deletions}")
+            };
+            ("Git Diff", format!(" ({old_label} → {new_label})"), stats)
+        }
+    };
     let title = if count == 0 {
-        format!("Diff: {} ", pane.relative_path)
+        format!("{prefix}: {}{side_labels}{diff_stats} ", pane.relative_path)
     } else {
-        format!("Diff: {} · {}/{}", pane.relative_path, selected + 1, count)
+        format!(
+            "{prefix}: {}{side_labels}{diff_stats} · {}/{count}",
+            pane.relative_path,
+            selected + 1
+        )
     };
     let right = rect.right().saturating_sub(1);
-    let nav_buttons = [
-        ("Prev", HitTarget::ReviewPrev, theme.fg_muted),
-        ("Next", HitTarget::ReviewNext, theme.fg_muted),
-        ("Close", HitTarget::DiffClose, theme.fg_accent),
+    struct NavSpec {
+        full: &'static str,
+        compact: &'static str,
+        target: HitTarget,
+        color: Color,
+    }
+    let mut specs = vec![
+        NavSpec {
+            full: "Prev",
+            compact: "‹",
+            target: HitTarget::ReviewPrev,
+            color: theme.fg_muted,
+        },
+        NavSpec {
+            full: "Next",
+            compact: "›",
+            target: HitTarget::ReviewNext,
+            color: theme.fg_muted,
+        },
     ];
-    let nav_width: u16 = nav_buttons
+    if matches!(pane.kind, DiffPaneKind::Git { .. }) {
+        specs.push(NavSpec {
+            full: "Open",
+            compact: "↗",
+            target: HitTarget::DiffOpenFile,
+            color: theme.accent_green,
+        });
+    }
+    specs.push(NavSpec {
+        full: "Close",
+        compact: "✕",
+        target: HitTarget::DiffClose,
+        color: theme.fg_accent,
+    });
+    let total_width = |buttons: &[(&'static str, HitTarget, Color)]| -> u16 {
+        let mut total = 0u16;
+        for (index, (label, _, _)) in buttons.iter().enumerate() {
+            if index > 0 {
+                total = total.saturating_add(1);
+            }
+            total = total.saturating_add(UnicodeWidthStr::width(*label) as u16 + 2);
+        }
+        total
+    };
+    let full_buttons: Vec<(&'static str, HitTarget, Color)> = specs
         .iter()
-        .map(|(label, _, _)| UnicodeWidthStr::width(*label) as u16 + 3)
-        .sum();
-    let title_max = rect.width.saturating_sub(nav_width.saturating_add(3)) as usize;
+        .map(|spec| (spec.full, spec.target, spec.color))
+        .collect();
+    let compact_labels = |compact_close: bool| -> Vec<(&'static str, HitTarget, Color)> {
+        specs
+            .iter()
+            .enumerate()
+            .map(|(index, spec)| {
+                let is_close = index + 1 == specs.len();
+                let label = if is_close && !compact_close {
+                    spec.full
+                } else {
+                    spec.compact
+                };
+                (label, spec.target, spec.color)
+            })
+            .collect()
+    };
+    let min_x = rect.x.saturating_add(2).min(right);
+    let budget = right.saturating_sub(min_x);
+    let mut nav_buttons = if total_width(&full_buttons) <= budget {
+        full_buttons
+    } else {
+        let mixed = compact_labels(false);
+        if total_width(&mixed) <= budget {
+            mixed
+        } else {
+            let mut compact = compact_labels(true);
+            let relaxed_budget = right.saturating_sub(rect.x);
+            while compact.len() > 1 && total_width(&compact) > relaxed_budget {
+                compact.remove(0);
+            }
+            compact
+        }
+    };
+    let nav_width = total_width(&nav_buttons);
+    let nav_start = right.saturating_sub(nav_width).max(rect.x);
+    let title_max = nav_start
+        .saturating_sub(rect.x.saturating_add(2))
+        .saturating_sub(1) as usize;
     if title_max > 0 {
         draw_text(
             buffer,
@@ -254,10 +359,8 @@ fn render_diff_header(
                 .add_modifier(Modifier::BOLD),
         );
     }
-    let mut nav_x = right
-        .saturating_sub(nav_width.saturating_sub(1))
-        .max(rect.x.saturating_add(2));
-    for (label, target, color) in nav_buttons {
+    let mut nav_x = nav_start;
+    for (label, target, color) in nav_buttons.drain(..) {
         draw_button(
             buffer, &mut nav_x, rect.y, right, label, target, hits, color, bg,
         );
@@ -307,14 +410,34 @@ fn render_diff_header(
         },
         bg,
     );
-    let actions = [
-        ("Accept", HitTarget::ReviewAccept, theme.accent_green),
-        ("Reject", HitTarget::ReviewReject, theme.accent_red),
-        ("All OK", HitTarget::ReviewAcceptAll, theme.accent_green),
-        ("All No", HitTarget::ReviewRejectAll, theme.accent_red),
-    ];
-    for (label, target, color) in actions {
-        draw_button(buffer, &mut x, row, right, label, target, hits, color, bg);
+    if matches!(pane.kind, DiffPaneKind::Review) {
+        let actions = [
+            ("Accept", HitTarget::ReviewAccept, theme.accent_green),
+            ("Reject", HitTarget::ReviewReject, theme.accent_red),
+            ("All OK", HitTarget::ReviewAcceptAll, theme.accent_green),
+            ("All No", HitTarget::ReviewRejectAll, theme.accent_red),
+        ];
+        for (label, target, color) in actions {
+            draw_button(buffer, &mut x, row, right, label, target, hits, color, bg);
+        }
+    }
+    if let DiffPaneKind::Git { old_label, .. } = pane.kind {
+        let (label, color) = if old_label == "HEAD" {
+            ("Unstage", theme.accent_amber)
+        } else {
+            ("Stage", theme.accent_green)
+        };
+        draw_button(
+            buffer,
+            &mut x,
+            row,
+            right,
+            label,
+            HitTarget::DiffToggleStage,
+            hits,
+            color,
+            bg,
+        );
     }
 }
 
@@ -385,15 +508,21 @@ pub(crate) fn render_diff_view(
     );
     let hunks = &pane.file_review.hunks;
     if hunks.is_empty() {
-        let message = "No pending hunks — baseline matches disk";
-        let width = UnicodeWidthStr::width(message) as u16;
+        let message = match pane.kind {
+            DiffPaneKind::Review => "No pending hunks — baseline matches disk".to_owned(),
+            DiffPaneKind::Git {
+                old_label,
+                new_label,
+            } => format!("No differences between {old_label} and {new_label}"),
+        };
+        let width = UnicodeWidthStr::width(message.as_str()) as u16;
         let x = body.x + body.width.saturating_sub(width) / 2;
         let y = body.y + body.height / 2;
         draw_text(
             buffer,
             x,
             y,
-            message,
+            &message,
             body.right(),
             Style::default().fg(theme.fg_muted).bg(theme.bg_editor),
         );
@@ -972,7 +1101,7 @@ pub(crate) fn render_inline_document(
                         .fg(if active_line {
                             theme.fg_bright
                         } else {
-                            theme.fg_muted
+                            theme.muted_on(bg)
                         })
                         .bg(bg),
                 );
@@ -1121,5 +1250,313 @@ pub(crate) fn render_gutter_markers(
             area.x.saturating_add(1),
             Style::default().fg(color).bg(bg),
         );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use kurode_core::LineEnding;
+    use kurode_review::FileReview;
+
+    fn sample_file_review() -> FileReview {
+        FileReview {
+            path: std::path::PathBuf::from("src/main.rs"),
+            disk_text: "fn main() {\n    new();\n}\n".to_owned(),
+            line_ending: LineEnding::Lf,
+            hunks: vec![Hunk {
+                old_start: 1,
+                old_len: 1,
+                new_start: 1,
+                new_len: 1,
+                old_lines: vec!["    old();".to_owned()],
+                new_lines: vec!["    new();".to_owned()],
+            }],
+        }
+    }
+
+    fn row_text(buffer: &Buffer, y: u16, width: u16) -> String {
+        (0..width)
+            .map(|x| buffer.cell((x, y)).map(|cell| cell.symbol()).unwrap_or(" "))
+            .collect()
+    }
+
+    #[test]
+    fn narrow_diff_header_keeps_close_and_open_buttons_reachable() {
+        let theme = Theme::tokyo_night();
+        let file_review = sample_file_review();
+        for width in [20u16, 24, 28, 32] {
+            for kind in [
+                DiffPaneKind::Review,
+                DiffPaneKind::Git {
+                    old_label: "HEAD",
+                    new_label: "Index",
+                },
+            ] {
+                let pane = DiffPaneView {
+                    file_name: "main.rs",
+                    relative_path: "src/main.rs",
+                    file_review: &file_review,
+                    selected_hunk: 0,
+                    layout: DiffLayout::Unified,
+                    scroll: 0,
+                    kind,
+                };
+                let area = Rect::new(0, 0, width, 2);
+                let mut buffer = Buffer::empty(area);
+                let mut hits = HitMap::default();
+                render_diff_header(&mut buffer, area, &theme, &pane, &mut hits);
+
+                let close = hits
+                    .regions()
+                    .iter()
+                    .find(|region| region.target == HitTarget::DiffClose)
+                    .unwrap_or_else(|| panic!("width {width}: missing DiffClose region"));
+                assert!(close.rect.width > 0 && close.rect.right() <= width);
+                assert_eq!(
+                    hits.hit(close.rect.x + close.rect.width / 2, close.rect.y),
+                    Some(&HitTarget::DiffClose),
+                    "width {width}: Close clickable for {kind:?}"
+                );
+                if matches!(kind, DiffPaneKind::Git { .. }) {
+                    let open = hits
+                        .regions()
+                        .iter()
+                        .find(|region| region.target == HitTarget::DiffOpenFile)
+                        .unwrap_or_else(|| panic!("width {width}: missing DiffOpenFile region"));
+                    assert!(open.rect.width > 0 && open.rect.right() <= width);
+                    assert_eq!(
+                        hits.hit(open.rect.x + open.rect.width / 2, open.rect.y),
+                        Some(&HitTarget::DiffOpenFile),
+                        "width {width}: Open clickable for Git diff"
+                    );
+                }
+                let nav_targets = [
+                    HitTarget::ReviewPrev,
+                    HitTarget::ReviewNext,
+                    HitTarget::DiffOpenFile,
+                    HitTarget::DiffClose,
+                ];
+                let nav_regions: Vec<_> = hits
+                    .regions()
+                    .iter()
+                    .filter(|region| nav_targets.contains(&region.target))
+                    .collect();
+                for region in &nav_regions {
+                    assert!(region.rect.right() <= width, "width {width}: {region:?}");
+                }
+                for (index, first) in nav_regions.iter().enumerate() {
+                    for second in nav_regions.iter().skip(index + 1) {
+                        let overlaps = first.rect.x < second.rect.right()
+                            && second.rect.x < first.rect.right();
+                        assert!(
+                            !overlaps,
+                            "width {width}: overlapping nav buttons {first:?} {second:?}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn wide_diff_header_keeps_full_button_labels_and_title() {
+        let theme = Theme::tokyo_night();
+        let file_review = sample_file_review();
+        for (kind, expected) in [
+            (DiffPaneKind::Review, "Diff: src/main.rs"),
+            (
+                DiffPaneKind::Git {
+                    old_label: "HEAD",
+                    new_label: "Index",
+                },
+                "Git Diff: src/main.rs (HEAD → Index)",
+            ),
+        ] {
+            let pane = DiffPaneView {
+                file_name: "main.rs",
+                relative_path: "src/main.rs",
+                file_review: &file_review,
+                selected_hunk: 0,
+                layout: DiffLayout::Unified,
+                scroll: 0,
+                kind,
+            };
+            let width = 140u16;
+            let area = Rect::new(0, 0, width, 2);
+            let mut buffer = Buffer::empty(area);
+            let mut hits = HitMap::default();
+            render_diff_header(&mut buffer, area, &theme, &pane, &mut hits);
+            let row = row_text(&buffer, 0, width);
+            assert!(row.contains(expected), "{row:?}");
+            assert!(row.contains("[Prev]"), "{row:?}");
+            assert!(row.contains("[Next]"), "{row:?}");
+            assert!(row.contains("[Close]"), "{row:?}");
+            if matches!(kind, DiffPaneKind::Git { .. }) {
+                assert!(row.contains("[Open]"), "{row:?}");
+            }
+        }
+    }
+    fn render_wide_git_header(
+        file_review: &FileReview,
+        old_label: &str,
+    ) -> (String, String, HitMap) {
+        let theme = Theme::tokyo_night();
+        let pane = DiffPaneView {
+            file_name: "main.rs",
+            relative_path: "src/main.rs",
+            file_review,
+            selected_hunk: 0,
+            layout: DiffLayout::Unified,
+            scroll: 0,
+            kind: DiffPaneKind::Git {
+                old_label,
+                new_label: "Index",
+            },
+        };
+        let width = 140u16;
+        let area = Rect::new(0, 0, width, 2);
+        let mut buffer = Buffer::empty(area);
+        let mut hits = HitMap::default();
+        render_diff_header(&mut buffer, area, &theme, &pane, &mut hits);
+        (
+            row_text(&buffer, 0, width),
+            row_text(&buffer, 1, width),
+            hits,
+        )
+    }
+
+    #[test]
+    fn wide_git_header_shows_add_delete_stats() {
+        let file_review = FileReview {
+            path: std::path::PathBuf::from("src/main.rs"),
+            disk_text: "fn main() {\n    new();\n    extra();\n    more();\n}\n".to_owned(),
+            line_ending: LineEnding::Lf,
+            hunks: vec![Hunk {
+                old_start: 1,
+                old_len: 2,
+                new_start: 1,
+                new_len: 3,
+                old_lines: vec!["    old();".to_owned(), "    gone();".to_owned()],
+                new_lines: vec![
+                    "    new();".to_owned(),
+                    "    extra();".to_owned(),
+                    "    more();".to_owned(),
+                ],
+            }],
+        };
+        let (title_row, action_row, _) = render_wide_git_header(&file_review, "HEAD");
+        assert!(
+            title_row.contains("Git Diff: src/main.rs (HEAD → Index) +3 −2 · 1/1"),
+            "{title_row:?}"
+        );
+        assert!(!title_row.contains("+0 −0"), "{title_row:?}");
+        assert!(action_row.contains("[Unstage]"), "{action_row:?}");
+        assert!(!action_row.contains("[Stage]"), "{action_row:?}");
+        for forbidden in ["[Accept]", "[Reject]", "[All OK]", "[All No]"] {
+            assert!(
+                !action_row.contains(forbidden),
+                "Git diff must not show review action {forbidden}: {action_row:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn git_header_omits_stats_when_no_hunks() {
+        let file_review = FileReview {
+            path: std::path::PathBuf::from("src/main.rs"),
+            disk_text: "fn main() {}\n".to_owned(),
+            line_ending: LineEnding::Lf,
+            hunks: Vec::new(),
+        };
+        let (title_row, _, _) = render_wide_git_header(&file_review, "HEAD");
+        assert!(
+            title_row.contains("Git Diff: src/main.rs (HEAD → Index)"),
+            "{title_row:?}"
+        );
+        assert!(!title_row.contains("+0 −0"), "{title_row:?}");
+    }
+
+    #[test]
+    fn git_stage_button_label_and_hit_follow_old_label() {
+        let file_review = sample_file_review();
+        for (old_label, expected_label, forbidden_label) in [
+            ("HEAD", "[Unstage]", "[Stage]"),
+            ("Index", "[Stage]", "[Unstage]"),
+        ] {
+            let (_, action_row, hits) = render_wide_git_header(&file_review, old_label);
+            assert!(action_row.contains(expected_label), "{action_row:?}");
+            assert!(!action_row.contains(forbidden_label), "{action_row:?}");
+            let region = hits
+                .regions()
+                .iter()
+                .find(|region| region.target == HitTarget::DiffToggleStage)
+                .unwrap_or_else(|| panic!("{old_label}: missing DiffToggleStage region"));
+            assert!(region.rect.width > 0 && region.rect.height == 1);
+            assert_eq!(
+                hits.hit(region.rect.x + region.rect.width / 2, region.rect.y),
+                Some(&HitTarget::DiffToggleStage),
+                "{old_label}: toggle stage clickable"
+            );
+        }
+    }
+
+    #[test]
+    fn narrow_diff_action_row_buttons_stay_in_bounds_and_disjoint() {
+        let theme = Theme::tokyo_night();
+        let file_review = sample_file_review();
+        for width in [20u16, 24, 28, 32] {
+            for old_label in ["HEAD", "Index"] {
+                let kind = DiffPaneKind::Git {
+                    old_label,
+                    new_label: "Index",
+                };
+                let pane = DiffPaneView {
+                    file_name: "main.rs",
+                    relative_path: "src/main.rs",
+                    file_review: &file_review,
+                    selected_hunk: 0,
+                    layout: DiffLayout::Unified,
+                    scroll: 0,
+                    kind,
+                };
+                let area = Rect::new(0, 0, width, 2);
+                let mut buffer = Buffer::empty(area);
+                let mut hits = HitMap::default();
+                render_diff_header(&mut buffer, area, &theme, &pane, &mut hits);
+                for region in hits.regions() {
+                    assert!(
+                        region.rect.width > 0
+                            && region.rect.right() <= width
+                            && region.rect.bottom() <= 2,
+                        "width {width} {old_label}: out-of-bounds {region:?}"
+                    );
+                }
+                let row_regions: Vec<_> = hits
+                    .regions()
+                    .iter()
+                    .filter(|region| region.rect.y == 1)
+                    .collect();
+                for (index, first) in row_regions.iter().enumerate() {
+                    for second in row_regions.iter().skip(index + 1) {
+                        let overlaps = first.rect.x < second.rect.right()
+                            && second.rect.x < first.rect.right();
+                        assert!(
+                            !overlaps,
+                            "width {width} {old_label}: overlapping action buttons {first:?} {second:?}"
+                        );
+                    }
+                }
+                if width <= 24 {
+                    assert!(
+                        !hits
+                            .regions()
+                            .iter()
+                            .any(|region| region.target == HitTarget::DiffToggleStage),
+                        "width {width} {old_label}: toggle should be dropped when it cannot fit"
+                    );
+                }
+            }
+        }
     }
 }

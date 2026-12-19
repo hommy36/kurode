@@ -13,15 +13,16 @@ use kurode_config::Config;
 use ratatui::Frame;
 use ratatui::layout::Rect;
 
-pub use layout::{BottomPanelTab, Layout, LayoutState, SeparatorKind, SplitAxis};
+pub use layout::{BottomPanelTab, Layout, LayoutState, SeparatorKind, SidebarView, SplitAxis};
 pub use render::{
     CodeActionItemView, CodeActionView, CodeIntelView, CompletionItemView, CompletionView,
-    ConflictView, DiagnosticCounts, DiagnosticSeverity, DiagnosticView, DiffLayout, DiffPaneView,
-    EditorTabView, FindBarView, GlobalSearchView, HitMap, HitRegion, HitTarget, HoverView,
-    LspStatusState, LspStatusView, OverlayItem, OverlayModel, PaletteItemView, PaletteView,
-    ProblemView, ProblemsView, RenamePromptView, ReviewView, SearchFileView, SearchHitView,
-    SecondaryEditorView, SignatureParameterView, SignatureView, ToastView, TopBarView, TopMenu,
-    TopMenuItemView, TopMenuView, View,
+    ConflictView, DiagnosticCounts, DiagnosticSeverity, DiagnosticView, DiffLayout, DiffPaneKind,
+    DiffPaneView, EditorTabView, FindBarView, GlobalSearchView, HitMap, HitRegion, HitTarget,
+    HoverView, LspStatusState, LspStatusView, OutputLevel, OutputLineView, OutputView, OverlayItem,
+    OverlayModel, PaletteItemView, PaletteView, ProblemView, ProblemsView, RenamePromptView,
+    ReviewView, ScmPanelView, SearchFileView, SearchHitView, SecondaryEditorView,
+    SignatureParameterView, SignatureView, ToastView, TopBarView, TopMenu, TopMenuItemView,
+    TopMenuView, View,
 };
 pub use review_render::diff_view_row_layout;
 pub use theme::{BUILTIN_THEMES, BuiltinThemeInfo, Theme, ThemeError};

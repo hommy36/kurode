@@ -190,7 +190,7 @@ pub(crate) fn render_completion(
                     y,
                     &format!(" {kind_text}"),
                     max_x,
-                    Style::default().fg(theme.fg_muted).bg(row_bg),
+                    Style::default().fg(theme.muted_on(row_bg)).bg(row_bg),
                 );
                 x = x
                     .saturating_add(1)
@@ -206,7 +206,7 @@ pub(crate) fn render_completion(
                     y,
                     &truncate_display(detail, remaining),
                     max_x,
-                    Style::default().fg(theme.fg_muted).bg(row_bg),
+                    Style::default().fg(theme.muted_on(row_bg)).bg(row_bg),
                 );
             }
         }

@@ -53,7 +53,7 @@ flowchart TD
     Plugin -- "Commands / Keymaps / Status Segments / Hooks" --> Bus
 ```
 
-### 2.2 Cargo Workspace 10 个核心 Crate 职责
+### 2.2 Cargo Workspace 核心 Crate 与捆绑扩展职责
 
 | Crate 路径 | 核心依赖 | 职责边界 |
 | :--- | :--- | :--- |
@@ -66,7 +66,10 @@ flowchart TD
 | `crates/review` | `notify`, `similar`, `git2` | 防抖文件系统监听器、项目级基线快照仓库（`BaselineStore`）、基于 `similar` 的默认行级 Hunk Diff 计算、面向 `passive`/`interactive` 的统一审查状态机 |
 | `crates/search` | `ignore`, `nucleo-matcher`, `grep-regex`, `grep-searcher` | 尊重 `.gitignore` 的极速模糊文件查找（`Ctrl+P`）与 ripgrep 内核级全局正则搜索（`Ctrl+Shift+F`） |
 | `crates/plugin` | `mlua` (`lua54`, `vendored`) | 静态内置 Lua 5.4 宿主、暴露 `ide.*` API、插件发现与热重载、事件钩子派发与执行预算护栏 |
-| `crates/config` | `toml`, `serde`, `dirs` | 启动时加载并校验 `config.toml`、可选 `languages.toml` 与 `themes/*.toml`，单个文件损坏时独立降级并汇总警告；不包含 `keybindings.toml` 或配置热重载（当前无此功能） |
+| `crates/config` | `toml`, `serde`, `dirs` | 启动时加载并校验 `config.toml`、可选 `languages.toml` 与 `themes/*.toml`，单个文件损坏时独立降级并汇总警告；支持在给定基础语言矩阵上叠加用户覆盖（`load_from_dir_with_base` / `load_languages_with_base`）；另提供可选 `keybindings.toml`（规则/预设解析校验）与 `.kurode/workspace.toml`（多根工作区模型/路径校验）基础 API，尚未接入主界面键位引擎或多根工作区；不包含配置热重载（当前无此功能） |
+| `crates/extension` | `kurode-config`, `serde`, `toml`, `thiserror` | 捆绑扩展契约：`extension.toml` manifest 解析校验、扩展 ID/激活事件/语言贡献校验、`ExtensionRegistry` 注册与语言矩阵合并；不含 UI/I/O 运行时 |
+| `extensions/cpp` | `kurode-extension` | C/C++ 捆绑插件：manifest 嵌入（`include_str!`），贡献 `cpp` 语言、clangd 服务器、根标记与 `language_ids` 映射 |
+| `extensions/cmake` | `kurode-extension` | CMake 捆绑插件骨架：当前仅 manifest 与激活事件声明，工程探测/构建任务在后续切片实现 |
 
 ### 2.3 关键技术选型论证：为什么嵌入式终端选择 `alacritty_terminal` 而非轻量 `vt100`？
 
@@ -111,11 +114,11 @@ flowchart TD
 ```
 
 **布局特性：**
-- **顶部菜单栏（VSCode 风格）**：最顶部 1 行顶栏，左侧 `◆ Kurode` 品牌与 `File / Edit / Selection / View / Go / Terminal / Help` 下拉菜单（支持鼠标点击与方向键/Enter/Esc 导航）；中间提供后退/前进与搜索框（点击打开 Quick Open）；右侧布局按钮可一键切换分屏、底部面板（`▤`）、侧边栏（`◧`）与 AI Dock（`󰚩 AI`）。窄终端下顶栏会响应式隐藏搜索框和部分菜单项，优先保留右侧布局按钮。AI Dock 最大化时顶栏仍保留；收起时按钮显示 `AI+`，可直接恢复停靠区。
-- **左侧活动栏 + 侧边栏**：活动栏提供 Explorer 折叠/展开按钮与底部 Theme Picker 入口；侧边栏为 Explorer 文件树（带 Git 状态着色与待审标记），`Ctrl+B` 一键折叠/展开。全局搜索为覆盖式浮层（`Ctrl+Shift+F` / `Alt+Shift+F`）。
-- **底部面板（VSCode 风格）**：`Ctrl+J` 或顶栏 `▤` 按钮展开/收起，位于工作区底部（Activity Bar 右侧），内置 `Problems` / `Output` / `Terminal` 三个可点击标签页：Problems 展示 LSP 诊断（`Alt+E` 直达），Output 与 Terminal 预留给后续构建/工具输出与集成终端（当前显示占位说明）。
+- **顶部菜单栏（VSCode 风格）**：最顶部 1 行顶栏，左侧 `◆ Kurode` 品牌与 `File / Edit / Selection / View / Go / Terminal / Help` 下拉菜单（支持鼠标点击与方向键/Enter/Esc 导航）；中间提供后退/前进与搜索框（点击打开 Quick Open）；右侧布局按钮可一键切换分屏、底部面板（`▤`）、侧边栏（`◧`）与 AI Dock（`󰚩 AI`）。窄终端下顶栏会响应式隐藏搜索框和部分菜单项，优先保留右侧布局按钮；搜索框空间不足以完整显示占位文案时退化为紧凑 `⌕` 图标按钮并保留 `TopSearch` 命中区。AI Dock 最大化时顶栏仍保留；收起时按钮显示 `AI+`，可直接恢复停靠区。
+- **左侧活动栏 + 侧边栏**：活动栏提供 Explorer 与 Git（Source Control）图标及底部 Theme Picker 入口；Explorer 图标切换到文件树（带 Git 状态着色与待审标记），Git 图标切换到 Source Control 面板，再次点击当前图标可折叠/展开侧栏，`Ctrl+B` 一键折叠/展开；`crates/config` 的多根工作区模型尚未接入主界面。全局搜索为覆盖式浮层（`Ctrl+Shift+F` / `Alt+Shift+F`）。
+- **底部面板（VSCode 风格）**：`Ctrl+J` 或顶栏 `▤` 按钮展开/收起，位于工作区底部（Activity Bar 右侧），内置 `Problems` / `Output` / `Terminal` 三个可点击标签页：Problems 展示 LSP 诊断（`Alt+E` 直达）；Output 收集启动警告、LSP 状态/请求错误、Review 刷新错误、保存错误与 Git/Terminal 操作日志，支持滚轮/方向键/`PageUp`/`PageDown`/`Home`/`End` 滚动、点击内容聚焦、聚焦时 `Ctrl+K` 清空；聚焦时活动标签使用选区底色+下划线、分隔线高亮并显示左侧 `▎`，未聚焦时 Problems 选中行降为弱高亮；状态栏右侧槽优先预留，焦点位于 AI Dock 或底部面板时显示对应 `AI / OUTPUT / PROBLEMS / TERMINAL / SCM COMMIT FOCUS` 胶囊，左侧按优先级截断并以 `…` 结束；Terminal 懒启动系统 Shell，拥有独立尺寸/焦点/粘贴/按键路由，退出后按 `Enter` 重启。
 - **中间多标签代码/Diff 区**：支持右侧分屏（`Ctrl+\`，等价 `View: Split Editor Right`）与上下分屏（命令面板 `View: Split Editor Down`）、未保存圆点标记、行号槽 Git 变更竖条（`▎` 新增/修改/删除）与行内 LSP 报错标记。
-- **右侧 AI CLI 停靠区**：固定停靠右侧（`ai_dock_position` 已移除，旧配置中的该键会被忽略；`Ctrl+J` 仅控制底部面板），由 Kurode 绘制会话管理标题栏、PTY 会话标签与收起/展开/最大化/新建控制；会话运行时，其余内容直接渲染 PTY 快照，由各 AI CLI 自行负责内部界面与交互。支持收起/展开（`Ctrl+Shift+B`、顶栏 `AI` 按钮或 Dock 标题栏 `→`；收起仅隐藏布局、PTY 会话保持运行，焦点回到编辑器）以及单窗格临时全屏最大化（`Ctrl+Shift+M`）。空会话时由 Kurode 显示通用启动提示。
+- **右侧 AI CLI 停靠区**：固定停靠右侧（`ai_dock_position` 已移除，旧配置中的该键会被忽略；`Ctrl+J` 仅控制底部面板），由 Kurode 绘制会话管理标题栏、PTY 会话标签与收起/展开/最大化/新建控制；会话运行时，其余内容直接渲染 PTY 快照，由各 AI CLI 自行负责内部界面与交互。支持收起/展开（`Ctrl+Shift+B`、顶栏 `AI` 按钮或 Dock 标题栏 `→`；收起仅隐藏布局、PTY 会话保持运行，焦点回到编辑器）以及单窗格临时全屏最大化（`Ctrl+Shift+M`）。空会话时由 Kurode 显示通用启动提示。终端快照中的 OSC 9;4 进度与 OSC 133 命令运行状态会渲染到状态栏右侧终端槽与 Dock 标签（迷你进度条/百分比、不确定状态或忙碌标记），由快照缓存驱动、不新增定时器。
 - **欢迎页**：无打开标签时展示大号像素风 `KURODE` 双色块状 Logo、副标题与 4 条常用快捷键（`Ctrl+P` Quick Open、`F1` Command Palette、`Ctrl+L` Send Context to AI、`Ctrl+B` Toggle Sidebar）；宽屏排列为两列，窄屏回退为单列，Logo 在不足 53 列时回退为单行字标。
 - **鼠标拖拽调宽**：所有窗格分割线支持鼠标左键按下拖拽实时调宽，并记住用户各栏百分比偏好。
 
@@ -127,7 +130,7 @@ flowchart TD
   - 其余内置：`kanagawa-wave`、`vscode-dark-plus`、`gruvbox-dark`、`nord`、`rose-pine`、`catppuccin-latte`（亮色）。
   - **`obsidian`**：近黑底色（`#0a0a0a`）+ 电光蓝强调（`#6c9cff`）+ 暖琥珀高亮（`#ff9d2e`）。
   - **`transparent`**：主窗格背景与 PTY 默认背景均为 `Color::Reset`，直接使用终端自身背景色；选区/Diff 仍保留语义高亮。自定义主题 token 也支持写 `"reset"`。
-- **主题扩展**：支持通过 `<config_dir>/themes/<name>.toml`（Windows 为 `%APPDATA%\kurode\themes\`）定义完整语义 Token（`bg.editor`、`bg.sidebar`、`bg.panel`、`fg.muted`、`border.focused`、`diff.added_bg`、`diff.removed_bg`、`diag.error` 等），AI CLI 子终端的背景色同步通过 `OSC 11` 查询响应保持一体感。
+- **主题扩展**：支持通过 `<config_dir>/themes/<name>.toml`（Windows 为 `%APPDATA%\kurode\themes\`）定义完整语义 Token（`bg.editor`、`bg.sidebar`、`bg.panel`、`fg.muted`、`border.focused`、`diff.added_bg`、`diff.removed_bg`、`diag.error` 等），AI CLI 子终端的背景色同步通过 `OSC 11` 查询响应保持一体感。Tokyo Night / Catppuccin Latte / Nord 的 `syntax.comment` 已校准到可读范围；`Theme::muted_on(bg)` 针对实际背景（选中/悬停/Diff 行）将 `fg.muted` 自动补偿至 ≥4.5:1，用于 SCM 行次要文字、Problems 选中行标记、补全/命令面板提示、全局搜索结果与内联 Diff 行号。
 - **Nerd Font 状态图标约定**：
   - 文件类型图标：按扩展名与特殊文件名（`Cargo.toml`、`package.json`、`Dockerfile` 等）映射 Nerd Font glyph。
   - AI Agent 标签状态徽标：
@@ -172,8 +175,9 @@ flowchart TD
 | **布局与折叠** | `Ctrl+B` / `Ctrl+Shift+B` / ``Ctrl+` `` / `Ctrl+J` / `Ctrl+Shift+M` | - | 折叠左侧边栏 / 收起或展开右侧 AI Dock / 聚焦或折叠 AI 终端区 / 展开或收起底部面板（Problems/Output/Terminal） / 最大化 AI Dock |
 | **焦点逃逸** | `Alt+Left/Right/Up/Down` | `Alt+1/2/3` | 跨窗格切换焦点（即使在 AI PTY 内部也生效）；`Alt+T` 打开 Theme Picker |
 | **AI 协同** | `Ctrl+L` | - | 将当前选区（`@rel/path:L10-L42`）或文件树选中路径注入活跃 AI CLI 输入框 |
-| **LSP** | `F12` / `Alt+-` / `Alt+=` / `Ctrl+K Ctrl+I` / `Ctrl+Space` / `F2` / `Ctrl+.` / `Alt+E` | `Ctrl+Click` | 跳转定义 / 导航后退、前进 / Hover / 自动补全 / 重命名 / Code Action / Problems 面板 |
+| **LSP** | `F12` / `Ctrl+F12` / `Ctrl+T` / `Ctrl+Shift+O` / `Shift+F12` / `Ctrl+Shift+I` / `Alt+-` / `Alt+=` / `Ctrl+K Ctrl+I` / `Ctrl+Space` / `F2` / `Ctrl+.` / `Alt+E` | `Ctrl+Click` | 跳转定义 / 跳转声明 / 工作区符号 / 文档符号 / 查找引用 / 格式化文档（选区格式化经命令面板） / 导航后退、前进 / Hover / 自动补全 / 重命名 / Code Action / Problems 面板 |
 | **审查模式** | `Alt+Y` / `Alt+N` / `Alt+]` / `Alt+[` / `Alt+Shift+Y` / `Alt+Shift+N` / `Alt+D` / `Alt+V` / `Alt+Shift+R` | - | Interactive 模式下 Accept/Reject Hunk、上下跳转、整文件 Accept/Reject；Diff 视图与布局切换；重置基线到 Git HEAD |
+| **Source Control / Git Diff** | `Up/Down/PageUp/PageDown/Home/End` / `Enter` / `o` / `Space` 或 `s` / `m` / `r` / `Ctrl+Enter` / `Esc` | - | 列表导航 / 打开 Git Diff / 打开源文件 / 暂存或取消暂存（Git Diff 内 `s` 或标题栏 `Stage`/`Unstage` 同效） / 聚焦提交信息 / 刷新 / 提交 / 退出输入或关闭 Diff；Git Diff 标题栏显示 `+N −M` 统计并提供 `Unified`/`Split`、`Prev`/`Next`、`Open`、`Close` |
 
 ---
 
@@ -230,6 +234,12 @@ sequenceDiagram
 | **回滚与确认** | 随时点击侧边栏文件打开专用 Diff 视图（`Unified` / `Side-by-Side` 可切），支持逐块跳转和 `Reject` | 无需离开当前文件：按 `Alt+Y` 确认该块（更新基线）、`Alt+N` 拒绝该块（精确还原回基线并写回磁盘），状态栏实时显示剩余 `N hunks` |
 | **适用场景** | 高速 Vibe Coding、完全信任 Agent 跑通全流程 | 核心模块重构、敏感业务逻辑修改、需要逐行把关审查 |
 
+### 5.4 Source Control 面板与 Git Diff
+
+- **面板（Activity Bar Git 图标切换的左侧栏 Source Control 视图）**：由 `crates/review::scm`（libgit2）读取仓库状态，展示当前分支/上游与 ahead/behind、提交信息输入框与 `Commit` 按钮（仅提交已暂存更改）、`MERGE CHANGES` / `STAGED CHANGES` / `CHANGES` / `UNTRACKED` 分组、状态字母（`A/M/D/R/T/U/!`）与 `+`/`−` 暂存/取消暂存按钮、刷新按钮，以及无仓库/错误/干净工作区提示。
+- **键盘与鼠标**：`Enter` 或点击文件行打开 Git Diff，`o` 打开源文件，`Space`/`s` 或点击 `+`/`−` 暂存/取消暂存，`m` 或点击输入框聚焦提交信息（`Esc` 退出，`Enter`/`Ctrl+Enter` 提交），`r` 或点击刷新按钮刷新，`Ctrl+Enter` 在列表区提交。
+- **Git Diff 基线**：按分组选择两侧内容——Staged 为 `HEAD`↔`Index`，Changes 为 `Index`↔`Working Tree`，Untracked 为 `Empty`↔`Working Tree`，Conflicts 为 `Ours`↔`Working Tree`；标题显示各 hunk 汇总的 `+N −M` 增删统计，支持 `Unified` / `Split`、`Prev` / `Next`、`Open`、`Close` 以及 `Stage`/`Unstage` 按钮（Staged 组为 `Unstage`，其余为 `Stage`；Editor 焦点下按 `s` 等效，窄宽度放不下时按钮不绘制也不注册命中）；打开期间状态栏首段显示 `Diff: <相对路径>` 与 `Git Diff: old → new`，不显示被覆盖标签页的 `Ln/Col`；二进制或非 UTF-8 文件给出提示；该视图隐藏 Review 的 Accept/Reject 操作（`Alt+Y`/`Alt+N` 等 Review 动作在此模式下提示改用 Source Control）。
+
 ---
 
 ## 6. 代码智能：Tree-sitter 与分阶段 LSP 架构
@@ -242,7 +252,7 @@ sequenceDiagram
 | **TypeScript / TSX** | `tree-sitter-typescript` | `typescript-language-server --stdio` | `tsconfig.json`, `package.json` |
 | **JavaScript / JSX** | `tree-sitter-javascript` | `typescript-language-server --stdio` | `package.json`, `jsconfig.json` |
 | **Python** | `tree-sitter-python` | `basedpyright-langserver --stdio` / `pyright-langserver --stdio` | `pyproject.toml`, `pyrightconfig.json`, `.venv` |
-| **C / C++** | `tree-sitter-c`, `tree-sitter-cpp` | `clangd` | `compile_commands.json`, `CMakeLists.txt`, `.clangd` |
+| **C / C++** | `tree-sitter-c`, `tree-sitter-cpp` | `clangd` | `compile_commands.json`, `build/compile_commands.json`, `CMakeLists.txt`, `.clangd`, `compile_flags.txt` |
 | **Markdown** | `tree-sitter-md` | *（仅语法高亮，可选 marksman）* | — |
 | **JSON** | `tree-sitter-json` | *（仅语法高亮）* | — |
 | **TOML** | `tree-sitter-toml-ng` | *（仅语法高亮，可选 taplo）* | — |
@@ -256,6 +266,12 @@ sequenceDiagram
   - **按需懒启动**：打开对应语言文件时才拉起对应 Language Server，不预先占满内存；找不到本机 Server 二进制时仅在状态栏显示 `LSP: offline`，绝不弹窗打扰；`didChange` 180ms 防抖，命令面板提供 `LSP: Restart Server`。
 - **二期（重度编写补齐，M5 已实现）**：
   - 基于同一套异步 `crates/lsp` 连接与文档版本号同步管线，已实现：`textDocument/completion`（`Ctrl+Space` 或输入 `.` / `::` 自动触发，自动补全浮层 + 实时模糊过滤 + snippet 占位符剥离）、`signatureHelp`（输入 `(` / `,` 或命令面板触发，高亮 `activeParameter`）、`rename`（跨文件 `F2` 重命名，兼容 `changes` / `documentChanges`，已打开标签单步 Undo、未打开文件保留 LF/CRLF 写回）与 `codeAction`（`Ctrl+.` 快速修复/重构，标记 preferred）。所有请求带 15 秒超时并在关闭浮层时发送 `$/cancelRequest`。
+- **当前增强（扩展切片 1/2 已实现）**：
+  - **语言与声明/实现跳转**：`textDocument/declaration`（`Ctrl+F12`）、`textDocument/implementation` 与 `textDocument/typeDefinition`（命令面板）；initialize capabilities 已声明 `documentSymbol`、`formatting`、`rangeFormatting`、`references`、`declaration`、`implementation`、`typeDefinition` 与 `workspace.symbol`。
+  - **符号与引用选择器**：`Ctrl+Shift+O` 文档符号（层级展平、模糊过滤）、`Ctrl+T` 工作区符号（`workspace/symbol` 多 server fan-out，新查询取消旧请求，generation 丢弃过期响应，按路径/位置/名称去重；每个响应到达即刷新部分候选，全部完成后标记状态，全失败显示 `Workspace symbol search failed`，部分失败聚合提示一次）与 `Shift+F12` 引用（去重列表）；均复用命令面板浮层，Enter/点击跳转并进入导航历史。迟到响应必须仍匹配当前活动文件且无其它浮层/菜单才生效；关闭或切换 palette 按模式取消 DocumentSymbol/Reference/WorkspaceSymbols pending，迟到错误不再 toast。
+  - **格式化**：`Ctrl+Shift+I` 整文件格式化与命令面板 `LSP: Format Selection` 选区格式化；入口先取消在途 Formatting/RangeFormatting，无活动文档/无路径/无选区分别给出明确提示；发送前 flush `didChange`，结果校验活动文件路径、buffer revision、edit 范围合法性与不重叠，过期/切换文件丢弃，非法 edit 报 `Formatting failed: invalid edit range` 且不改文本；空 edits 提示 `Already formatted`，合法非空但应用 0 条提示 `edits could not be applied`；成功编辑走 `WorkspaceEdit` 单步 Undo 并同步分屏/LSP，若 Find 打开则重算命中。Find 模式下仅放行布局/全局浮层等白名单 chord，不触发新增 LSP 编辑快捷键。
+  - **LSP 生命周期**：任一 `ServerState::Offline` 只记录日志，不再全局取消其它 server 的 pending 或无条件标记工作区符号不可用；离线 server 自身的 pending 由 supervisor 的 `RequestError`/超时清理。didOpen 对 `.h` 使用文档解析出的 `c`/`cpp` languageId 覆盖，`restart_for_path` 保留已记录文档的 languageId。
+  - **边界**：保存时格式化、头文件/源文件快速切换（clangd `switchSourceHeader`）、clang-format 兜底、call hierarchy / inlay hints、CMake 工程探测与构建任务尚未实现，留待后续切片。
 
 ---
 
@@ -407,11 +423,35 @@ extensions = ["py", "pyi"]
 root_markers = ["pyproject.toml", "pyrightconfig.json"]
 lsp = { cmd = "basedpyright-langserver", args = ["--stdio"] }
 
-[languages.cpp]
-extensions = ["c", "h", "cpp", "hpp", "cc"]
-root_markers = ["compile_commands.json", "CMakeLists.txt"]
+[languages.cpp] # 覆盖捆绑扩展 extensions/cpp/extension.toml 的默认贡献
+extensions = ["c", "h", "cpp", "hpp", "cc", "cxx", "hh", "hxx", "inl"]
+root_markers = ["compile_commands.json", "build/compile_commands.json", "CMakeLists.txt", ".clangd", "compile_flags.txt"]
 lsp = { cmd = "clangd", args = ["--background-index"] }
+
+[languages.cpp.language_ids]
+"*" = "cpp"
+"c" = "c"
+"h" = "cpp"
 ```
+
+说明：C/C++ 不再写死在 `LanguagesConfig::builtin()`，默认值来自捆绑扩展 `extensions/cpp/extension.toml`；`languages.toml` 在其上覆盖，且 `language_ids` 支持按扩展名与 `"*"` 映射 LSP `languageId`。
+
+### 8.3 键位与多根工作区配置基础
+
+- `<config_dir>/keybindings.toml`：支持 `[[keybindings]]`（`key`、`command`、可选 `when`/`args`）与内置 `preset`（`vscode` / `vim` / `helix`）的解析、校验、去重与合并规则，相关 API 位于 `crates/config::keybindings`。
+- 工作区 `.kurode/workspace.toml`：支持 `name`、`[[folders]]`（`path`、可选 `name`）、`roots` 与 `settings` 的模型解析、路径规范化及空/重复/缺失目录提示，相关 API 位于 `crates/config::workspace`。
+- 两者目前仅作为配置模型/基础 API 提供，尚未接入主界面键位引擎与多根工作区；`config.toml` 等仍无运行期配置热重载。
+
+### 8.4 捆绑扩展与 C/C++ 语言包（切片 1/2）
+
+- **目录与装配**：
+  - `crates/extension` 定义 `ExtensionManifest`、`LanguageContribution`、`LspServerContribution`、`ExtensionRegistry`；`register_source` 解析并校验 manifest，重复 ID 或语言贡献冲突（含扩展名重复）在临时副本校验，失败不部分登记；`languages_config()` 以 `LanguagesConfig::builtin()` 为底合并所有扩展贡献。
+  - `extensions/cpp`（package `kurode-ext-cpp`）与 `extensions/cmake`（`kurode-ext-cmake`）是编译进二进制的捆绑仓库插件，manifest 用 `include_str!` 嵌入，无运行期目录扫描；`crates/app` 为组合根，显式注册两份 manifest，并将合并结果传给 `load_from_dir_with_base`，最后叠加用户 `languages.toml`。
+  - `crates/config` 新增 `load_languages_with_base` / `load_from_dir_with_base`，`languages.toml` 解析失败回退到传入的 base；旧 `load_from_dir`/`load_languages` 继续用 `LanguagesConfig::builtin()`。
+- **C/C++ 语言归属与头文件上下文**：`.c` → C；`.cpp/.cc/.cxx/.hpp/.hh/.hxx/.inl` 与默认 `.h` → C++。`Document` 在打开、`set_path`/`save_as`、`replace_normalized_clean`（覆盖外部自动重载与冲突 Reload）时刷新同目录同 stem 兄弟源文件判定：通过目录项精确匹配 + `fs::metadata().is_file()` 确认普通文件（过滤目录/断链/权限错误），候选 C 源为 `.c`、C++ 源为 `.cpp/.cc/.cxx/.C/.CPP/.CC/.CXX`；存在 C 源且不存在任何 C++ 源时 `language_override = Some(C)`，否则保持 C++。`Document::language()` 优先返回 override；`SyntaxLanguage::from_document` 基于 `document.language()`；App 的 `Tab::invalidate_syntax` 在语言变化时重建 `SyntaxState`，重载后若语言变化则重开 LSP 文档以刷新 languageId。
+- **LSP 语言 ID**：`lsp_language_id(language_key, path, language_ids)` 先查扩展名小写键、再查 `"*"`，最后保留 rust/python/typescript/javascript 通用回退；cpp/c/h 特判已移除，C/C++ 映射完全由 `extensions/cpp/extension.toml` 声明。`LanguageConfig.language_ids` 在 overlay 时规范化（key trim、去前导点、小写，value trim）并拒绝空值/含空白值/规范化后重复 key；`validate()` 要求 key 为 `"*"` 或该语言已声明的扩展并保持规范形式。App 打开 `.h` 时以 `Document::language()` 解析结果调用 `LspManager::document_opened_with_language_id`（C→`c`、C++→`cpp`），LSP 重启时保留已跟踪文档的该值。
+- **扩展校验**：`LanguagesConfig::overlay` 返回 `Result`，同一 overlay 内大小写/空白规范化后重复的语言键报错且不部分修改 self；manifest `activation` 仅允许 `onLanguage:` / `onWorkspaceContains:` 前缀、payload 非空且无首尾空白、拒绝重复；语言贡献 id 必须为小写合法 id。
+- **当前插件范围**：`extensions/cmake` 只有 manifest 与激活事件，CMake 探测/Configure/Build/编译数据库提供器与 Task Runner 留待后续切片；`crates/plugin` 的 Lua 脚本引擎保持不变，两者概念独立（Extension＝语言/工具贡献，Lua Plugin＝命令/钩子脚本）。
 
 ---
 

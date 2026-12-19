@@ -6,10 +6,13 @@ use std::path::{Path, PathBuf};
 
 use kurode_config::{Config, IconStyle, LineNumberMode, ReviewMode};
 use kurode_core::{Document, FindMatch, Focus, Selection, TextBuffer, ToastLevel};
-use kurode_review::{FileReview, GitChange, GitStatus, Hunk, normalize_path_key};
+use kurode_review::{
+    FileReview, GitChange, GitStatus, Hunk, ScmChangeKind, ScmGroup, ScmStatus, normalize_path_key,
+};
 use kurode_syntax::LineHighlights;
 use kurode_term::{
-    ActivityState, RgbColor, SessionId, SnapCell, SnapFlags, TerminalManager, TerminalSnapshot,
+    ActivityState, ProgressState, RgbColor, SessionId, SnapCell, SnapFlags, TerminalManager,
+    TerminalSnapshot,
 };
 use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;
@@ -18,7 +21,7 @@ use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 use crate::icons::{self, IconTone};
-use crate::layout::{BottomPanelTab, Layout, SeparatorKind, SplitAxis};
+use crate::layout::{BottomPanelTab, Layout, SeparatorKind, SidebarView, SplitAxis};
 use crate::theme::Theme;
 
 /// One editable tab passed to the renderer.
@@ -118,6 +121,16 @@ pub struct ConflictView<'a> {
 }
 
 /// Data for the dedicated diff view pane.
+/// Origin of the dedicated diff view: synthetic review hunks or a Git SCM diff.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DiffPaneKind<'a> {
+    Review,
+    Git {
+        old_label: &'a str,
+        new_label: &'a str,
+    },
+}
+
 pub struct DiffPaneView<'a> {
     pub file_name: &'a str,
     pub relative_path: &'a str,
@@ -125,6 +138,7 @@ pub struct DiffPaneView<'a> {
     pub selected_hunk: usize,
     pub layout: DiffLayout,
     pub scroll: usize,
+    pub kind: DiffPaneKind<'a>,
 }
 
 /// Review data exposed to the renderer for the active file.
@@ -432,6 +446,41 @@ pub struct TopBarView<'a> {
     pub split_active: bool,
 }
 
+/// Visual severity for one Output panel entry.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OutputLevel {
+    Info,
+    Warn,
+    Error,
+}
+
+/// One line shown in the bottom Output panel.
+#[derive(Debug, Clone, Copy)]
+pub struct OutputLineView<'a> {
+    pub level: OutputLevel,
+    pub source: &'a str,
+    pub message: &'a str,
+}
+
+/// Contents and scroll state of the Output panel. `scroll` is measured in
+/// lines scrolled up from the tail (0 follows the newest line).
+#[derive(Debug, Clone, Copy, Default)]
+pub struct OutputView<'a> {
+    pub lines: &'a [OutputLineView<'a>],
+    pub scroll: usize,
+    pub focused: bool,
+}
+
+/// Source Control sidebar state passed to the renderer.
+pub struct ScmPanelView<'a> {
+    pub repo_available: bool,
+    pub status: Option<&'a ScmStatus>,
+    pub error: Option<&'a str>,
+    pub selected: usize,
+    pub commit_message: &'a str,
+    pub commit_focused: bool,
+}
+
 pub struct View<'a> {
     pub focus: Focus,
     pub config: &'a Config,
@@ -456,6 +505,11 @@ pub struct View<'a> {
     pub toast: Option<ToastView<'a>>,
     pub top_bar: TopBarView<'a>,
     pub bottom_panel_tab: BottomPanelTab,
+    pub output: OutputView<'a>,
+    pub panel_terminal: Option<SessionId>,
+    pub panel_terminal_focused: bool,
+    pub sidebar_view: SidebarView,
+    pub scm: Option<ScmPanelView<'a>>,
 }
 
 /// Clickable region produced during rendering.
@@ -472,7 +526,13 @@ pub enum HitTarget {
     TopToggleBottomPanel,
     TopSplitEditor,
     ActivityExplorer,
+    ActivitySourceControl,
     ActivityTheme,
+    ScmRefresh,
+    ScmCommitInput,
+    ScmCommitButton,
+    ScmFile { index: usize },
+    ScmStageAction { index: usize },
     SidebarEntry { index: usize },
     Separator(SeparatorKind),
     EditorTab { index: usize },
@@ -500,6 +560,7 @@ pub enum HitTarget {
     SearchResult { index: usize },
     ProblemsPanel,
     BottomPanelTab { tab: BottomPanelTab },
+    BottomPanelContent,
     ProblemItem { index: usize },
     CompletionItem { index: usize },
     CodeActionItem { index: usize },
@@ -522,6 +583,8 @@ pub enum HitTarget {
     DiffLayoutUnified,
     DiffLayoutSideBySide,
     DiffClose,
+    DiffOpenFile,
+    DiffToggleStage,
     ConflictReload,
     ConflictDiff,
     ConflictKeepMine,
@@ -636,17 +699,14 @@ pub(crate) fn render_frame(
         cursor,
     );
     if let Some(panel_rect) = layout.bottom_panel {
-        let problems = view
-            .code_intel
-            .as_ref()
-            .and_then(|intel| intel.problems.as_ref());
         crate::m4_render::render_bottom_panel(
             buffer,
             panel_rect,
             theme,
             view.bottom_panel_tab,
-            problems,
+            Some(view),
             hits,
+            cursor,
         );
     }
     render_status_bar(buffer, layout, theme, view);
@@ -723,6 +783,7 @@ pub(crate) fn render_frame(
         || view.overlay.is_some()
         || view.top_bar.menu.is_some()
         || code_intel_cursor_hidden
+        || view.output.focused
     {
         *cursor = None;
     }
@@ -858,7 +919,7 @@ fn render_top_bar(
     }
 
     let available = right_x.saturating_sub(x);
-    if available >= 26 {
+    if available >= 12 {
         let arrow_style = |enabled: bool| {
             if enabled {
                 Style::default().fg(theme.fg_primary).bg(theme.bg_status)
@@ -894,25 +955,30 @@ fn render_top_bar(
         let search_right = right_x.saturating_sub(1);
         if search_right > search_left {
             let region_width = search_right - search_left;
-            let width = 46.min(region_width);
-            if width >= 10 {
+            let placeholder = "⌕ Search files (Ctrl+P)";
+            let placeholder_width = UnicodeWidthStr::width(placeholder) as u16;
+            if region_width >= placeholder_width.saturating_add(2) {
+                let width = 46.min(region_width);
                 let x = search_left + (region_width - width) / 2;
                 let rect = Rect::new(x, y, width, 1);
-                fill(
-                    buffer,
-                    rect,
-                    Style::default().bg(theme.bg_editor).fg(theme.fg_muted),
-                );
-                let placeholder = "⌕ Search files (Ctrl+P)";
-                let text = truncate_display(placeholder, width.saturating_sub(2) as usize);
+                let style = Style::default().bg(theme.bg_editor).fg(theme.fg_muted);
+                fill(buffer, rect, style);
                 draw_text(
                     buffer,
                     x + 1,
                     y,
-                    &text,
+                    placeholder,
                     rect.right().saturating_sub(1),
-                    Style::default().bg(theme.bg_editor).fg(theme.fg_muted),
+                    style,
                 );
+                hits.push(HitTarget::TopSearch, rect);
+            } else if region_width >= 3 {
+                let width = 3u16.min(region_width);
+                let x = search_left + (region_width - width) / 2;
+                let rect = Rect::new(x, y, width, 1);
+                let style = Style::default().bg(theme.bg_editor).fg(theme.fg_muted);
+                fill(buffer, rect, style);
+                draw_text(buffer, x + 1, y, "⌕", x + 2, style);
                 hits.push(HitTarget::TopSearch, rect);
             }
         }
@@ -1061,14 +1127,17 @@ fn render_activity(
         return;
     }
     fill(buffer, rect, Style::default().bg(theme.bg_activity));
+    let icons_style = view.config.ui.icons;
+    let active_column = !layout.dock_maximized;
+    let explorer_active = active_column && view.sidebar_view == SidebarView::Explorer;
+    let scm_active = active_column && view.sidebar_view == SidebarView::SourceControl;
     hits.push(HitTarget::ActivityExplorer, rect);
 
-    let active = !layout.dock_maximized;
-    let icon = icons::explorer_activity_icon(view.config.ui.icons);
+    let icon = icons::explorer_activity_icon(icons_style);
     let icon_width = UnicodeWidthStr::width(icon) as u16;
     let icon_x = rect.x + rect.width.saturating_sub(icon_width) / 2;
     let icon_y = rect.y;
-    let icon_style = if active {
+    let icon_style = if explorer_active {
         Style::default()
             .fg(theme.fg_accent)
             .bg(theme.bg_activity)
@@ -1078,13 +1147,13 @@ fn render_activity(
     };
     draw_text(buffer, icon_x, icon_y, icon, rect.right(), icon_style);
 
-    // Active view indicator bar.
-    if active && view.focus == Focus::Explorer {
+    // Active view indicator bars.
+    if explorer_active && view.focus == Focus::Explorer {
         buffer.cell_mut((rect.x, icon_y)).map(|cell| {
             cell.set_symbol("▎")
                 .set_style(Style::default().fg(theme.fg_accent).bg(theme.bg_activity))
         });
-    } else if active && !view.tree.entries().is_empty() {
+    } else if explorer_active && !view.tree.entries().is_empty() {
         // Keep a subtle marker for the open Explorer view.
         buffer.cell_mut((rect.x, icon_y)).map(|cell| {
             cell.set_symbol("▏").set_style(
@@ -1095,9 +1164,47 @@ fn render_activity(
         });
     }
 
+    // Source Control icon directly below Explorer.
+    let scm_y = rect.y.saturating_add(2);
+    let theme_reserved = u16::from(rect.height >= 4);
+    if rect.height >= 3 && scm_y < rect.bottom().saturating_sub(theme_reserved) {
+        let scm_row = Rect::new(rect.x, scm_y, rect.width, 1);
+        hits.push(HitTarget::ActivitySourceControl, scm_row);
+        let scm_icon = icons::source_control_activity_icon(icons_style);
+        let scm_width = UnicodeWidthStr::width(scm_icon) as u16;
+        let scm_x = rect.x + rect.width.saturating_sub(scm_width) / 2;
+        let scm_style = if scm_active {
+            Style::default()
+                .fg(theme.fg_accent)
+                .bg(theme.bg_activity)
+                .add_modifier(Modifier::BOLD)
+        } else {
+            Style::default().fg(theme.fg_muted).bg(theme.bg_activity)
+        };
+        draw_text(buffer, scm_x, scm_y, scm_icon, rect.right(), scm_style);
+        let scm_has_status = view
+            .scm
+            .as_ref()
+            .is_some_and(|scm| scm.status.is_some_and(|status| status.change_count() > 0));
+        if scm_active && view.focus == Focus::Explorer {
+            buffer.cell_mut((rect.x, scm_y)).map(|cell| {
+                cell.set_symbol("▎")
+                    .set_style(Style::default().fg(theme.fg_accent).bg(theme.bg_activity))
+            });
+        } else if scm_active && scm_has_status {
+            buffer.cell_mut((rect.x, scm_y)).map(|cell| {
+                cell.set_symbol("▏").set_style(
+                    Style::default()
+                        .fg(theme.border_focused)
+                        .bg(theme.bg_activity),
+                )
+            });
+        }
+    }
+
     // Theme picker icon pinned to the bottom of the activity bar.
     if rect.height >= 4 {
-        let theme_icon = icons::theme_activity_icon(view.config.ui.icons);
+        let theme_icon = icons::theme_activity_icon(icons_style);
         let theme_w = UnicodeWidthStr::width(theme_icon) as u16;
         let theme_x = rect.x + rect.width.saturating_sub(theme_w) / 2;
         let theme_y = rect.bottom() - 1;
@@ -1136,22 +1243,60 @@ fn render_sidebar(
             .set_style(Style::default().bg(theme.bg_sidebar))
     });
 
-    // Header row: folder icon + uppercase workspace name.
-    let header_icon = icons::file_glyph(view.workspace_name, true, true, view.config.ui.icons);
-    let raw_header = format!("{} {}", header_icon, view.workspace_name.to_uppercase());
-    let header_max = sidebar.width.saturating_sub(2) as usize;
-    let header = truncate_display(&raw_header, header_max);
-    draw_text(
-        buffer,
-        sidebar.x + 1,
-        sidebar.y,
-        &header,
-        sidebar.right().saturating_sub(1),
-        Style::default()
-            .fg(theme.fg_muted)
-            .bg(theme.bg_sidebar)
-            .add_modifier(Modifier::BOLD),
-    );
+    // Header row: folder icon + workspace name, or Source Control header.
+    let header_style = Style::default()
+        .fg(theme.fg_muted)
+        .bg(theme.bg_sidebar)
+        .add_modifier(Modifier::BOLD);
+    if view.sidebar_view == SidebarView::SourceControl {
+        let icons_style = view.config.ui.icons;
+        let header_icon = icons::source_control_activity_icon(icons_style);
+        let refresh_icon = icons::scm_refresh_icon(icons_style);
+        let refresh_width = UnicodeWidthStr::width(refresh_icon) as u16;
+        let header_right = if sidebar.width >= refresh_width + 8 {
+            let refresh_x = sidebar.right().saturating_sub(refresh_width + 1);
+            draw_text(
+                buffer,
+                refresh_x,
+                sidebar.y,
+                refresh_icon,
+                sidebar.right().saturating_sub(1),
+                Style::default().fg(theme.fg_muted).bg(theme.bg_sidebar),
+            );
+            let hit_x = refresh_x.saturating_sub(1).max(sidebar.x);
+            hits.push(
+                HitTarget::ScmRefresh,
+                Rect::new(hit_x, sidebar.y, sidebar.right().saturating_sub(hit_x), 1),
+            );
+            refresh_x.saturating_sub(1)
+        } else {
+            sidebar.right().saturating_sub(1)
+        };
+        let raw_header = format!("{header_icon} SOURCE CONTROL");
+        let header_max = header_right.saturating_sub(sidebar.x + 1) as usize;
+        let header = truncate_display(&raw_header, header_max);
+        draw_text(
+            buffer,
+            sidebar.x + 1,
+            sidebar.y,
+            &header,
+            header_right,
+            header_style,
+        );
+    } else {
+        let header_icon = icons::file_glyph(view.workspace_name, true, true, view.config.ui.icons);
+        let raw_header = format!("{} {}", header_icon, view.workspace_name.to_uppercase());
+        let header_max = sidebar.width.saturating_sub(2) as usize;
+        let header = truncate_display(&raw_header, header_max);
+        draw_text(
+            buffer,
+            sidebar.x + 1,
+            sidebar.y,
+            &header,
+            sidebar.right().saturating_sub(1),
+            header_style,
+        );
+    }
 
     let entries_rect = layout.sidebar_entries;
     if entries_rect.width == 0 || entries_rect.height == 0 {
@@ -1162,6 +1307,10 @@ fn render_sidebar(
         entries_rect,
         Style::default().bg(theme.bg_sidebar).fg(theme.fg_primary),
     );
+    if view.sidebar_view == SidebarView::SourceControl {
+        render_scm_sidebar(buffer, entries_rect, theme, view, hits);
+        return;
+    }
     let entries = view.tree.entries();
     if entries.is_empty() {
         draw_text(
@@ -1305,6 +1454,409 @@ fn render_sidebar(
     }
 }
 
+fn scm_group_color(group: ScmGroup, theme: &Theme) -> Color {
+    match group {
+        ScmGroup::Conflicts => theme.diag_error,
+        ScmGroup::Staged => theme.accent_green,
+        ScmGroup::Changes => theme.accent_amber,
+        ScmGroup::Untracked => theme.accent_cyan,
+    }
+}
+
+fn scm_change_color(kind: ScmChangeKind, theme: &Theme) -> Color {
+    match kind {
+        ScmChangeKind::Added | ScmChangeKind::Untracked => theme.accent_green,
+        ScmChangeKind::Modified => theme.accent_amber,
+        ScmChangeKind::Deleted | ScmChangeKind::Conflicted => theme.diag_error,
+        ScmChangeKind::Renamed => theme.accent_blue,
+        ScmChangeKind::TypeChanged => theme.accent_purple,
+    }
+}
+
+fn render_scm_sidebar(
+    buffer: &mut Buffer,
+    area: Rect,
+    theme: &Theme,
+    view: &View<'_>,
+    hits: &mut HitMap,
+) {
+    let bg = theme.bg_sidebar;
+    let Some(scm) = view.scm.as_ref() else {
+        draw_text(
+            buffer,
+            area.x + 2,
+            area.y,
+            &truncate_display(
+                "No Git repository in workspace",
+                area.width.saturating_sub(4) as usize,
+            ),
+            area.right().saturating_sub(1),
+            Style::default().fg(theme.fg_muted).bg(bg),
+        );
+        return;
+    };
+    if !scm.repo_available {
+        draw_text(
+            buffer,
+            area.x + 2,
+            area.y,
+            &truncate_display("No Git repository", area.width.saturating_sub(4) as usize),
+            area.right().saturating_sub(1),
+            Style::default().fg(theme.fg_muted).bg(bg),
+        );
+        return;
+    }
+    if let Some(error) = scm.error {
+        draw_text(
+            buffer,
+            area.x + 2,
+            area.y,
+            &truncate_display(
+                "Source control error",
+                area.width.saturating_sub(4) as usize,
+            ),
+            area.right().saturating_sub(1),
+            Style::default()
+                .fg(theme.diag_error)
+                .bg(bg)
+                .add_modifier(Modifier::BOLD),
+        );
+        if area.height >= 2 {
+            draw_text(
+                buffer,
+                area.x + 2,
+                area.y + 1,
+                &truncate_display(error, area.width.saturating_sub(4) as usize),
+                area.right().saturating_sub(1),
+                Style::default().fg(theme.fg_muted).bg(bg),
+            );
+        }
+        if area.height >= 3 {
+            draw_text(
+                buffer,
+                area.x + 2,
+                area.y + 2,
+                "Press r to refresh",
+                area.right().saturating_sub(1),
+                Style::default().fg(theme.fg_muted).bg(bg),
+            );
+        }
+        return;
+    }
+    let Some(status) = scm.status else {
+        draw_text(
+            buffer,
+            area.x + 2,
+            area.y,
+            &truncate_display(
+                "Loading source control…",
+                area.width.saturating_sub(4) as usize,
+            ),
+            area.right().saturating_sub(1),
+            Style::default().fg(theme.fg_muted).bg(bg),
+        );
+        return;
+    };
+    let icon_style = view.config.ui.icons;
+    let y0 = area.y;
+
+    // Branch and upstream summary.
+    let branch = status.branch.as_deref().unwrap_or("(no branch)");
+    let mut branch_line = format!("{} {}", icons::git_branch_icon(icon_style), branch);
+    if let Some(upstream) = status.upstream.as_deref() {
+        branch_line.push_str(" → ");
+        branch_line.push_str(upstream);
+    }
+    if status.ahead > 0 || status.behind > 0 {
+        branch_line.push_str(&format!(" ↑{} ↓{}", status.ahead, status.behind));
+    }
+    draw_text(
+        buffer,
+        area.x + 1,
+        y0,
+        &truncate_display(&branch_line, area.width.saturating_sub(2) as usize),
+        area.right(),
+        Style::default()
+            .fg(theme.fg_bright)
+            .bg(bg)
+            .add_modifier(Modifier::BOLD),
+    );
+    if area.height <= 1 {
+        return;
+    }
+
+    // Commit message input box.
+    let input_rect = Rect::new(area.x, y0 + 1, area.width, 1);
+    let input_bg = if scm.commit_focused {
+        theme.bg_selection
+    } else {
+        theme.bg_hover
+    };
+    fill(buffer, input_rect, Style::default().bg(input_bg));
+    hits.push(HitTarget::ScmCommitInput, input_rect);
+    let (marker, marker_color) = if scm.commit_focused {
+        ("▎", theme.fg_accent)
+    } else {
+        ("│", theme.border_normal)
+    };
+    if let Some(cell) = buffer.cell_mut((area.x, y0 + 1)) {
+        cell.set_symbol(marker)
+            .set_style(Style::default().fg(marker_color).bg(input_bg));
+    }
+    let placeholder = "Message (click or m)";
+    let input_width = area.width.saturating_sub(3) as usize;
+    let (input_text, input_fg) = if scm.commit_message.is_empty() {
+        (truncate_display(placeholder, input_width), theme.fg_muted)
+    } else {
+        (
+            truncate_tail_display(scm.commit_message, input_width),
+            theme.fg_bright,
+        )
+    };
+    draw_text(
+        buffer,
+        area.x + 2,
+        y0 + 1,
+        &input_text,
+        area.right().saturating_sub(1),
+        Style::default().fg(input_fg).bg(input_bg),
+    );
+    if area.height <= 2 {
+        return;
+    }
+
+    // Commit button.
+    let staged_count = status.staged.len();
+    let label = if staged_count > 0 {
+        format!("✓ Commit ({staged_count})")
+    } else {
+        "Commit".to_owned()
+    };
+    let button_width =
+        (UnicodeWidthStr::width(label.as_str()) as u16 + 2).min(area.width.saturating_sub(2));
+    let button_rect = Rect::new(area.x + 1, y0 + 2, button_width, 1);
+    let enabled = staged_count > 0;
+    let button_bg = if enabled { theme.bg_hover } else { bg };
+    fill(buffer, button_rect, Style::default().bg(button_bg));
+    draw_text(
+        buffer,
+        area.x + 1,
+        y0 + 2,
+        &truncate_display(&label, button_width as usize),
+        area.right().saturating_sub(1),
+        Style::default()
+            .fg(if enabled {
+                theme.accent_green
+            } else {
+                theme.fg_muted
+            })
+            .bg(button_bg)
+            .add_modifier(if enabled {
+                Modifier::BOLD
+            } else {
+                Modifier::empty()
+            }),
+    );
+    if enabled {
+        hits.push(HitTarget::ScmCommitButton, button_rect);
+    }
+    if area.height <= 3 {
+        return;
+    }
+
+    draw_text(
+        buffer,
+        area.x,
+        y0 + 3,
+        &"─".repeat(area.width as usize),
+        area.right(),
+        Style::default().fg(theme.border_normal).bg(bg),
+    );
+    if area.height <= 4 {
+        return;
+    }
+    let list_y = y0 + 4;
+    let viewport_rows = area.bottom().saturating_sub(list_y) as usize;
+    if viewport_rows == 0 {
+        return;
+    }
+
+    let groups = [
+        (ScmGroup::Conflicts, status.conflicted.as_slice()),
+        (ScmGroup::Staged, status.staged.as_slice()),
+        (ScmGroup::Changes, status.unstaged.as_slice()),
+        (ScmGroup::Untracked, status.untracked.as_slice()),
+    ];
+    let entry_count: usize = groups.iter().map(|(_, changes)| changes.len()).sum();
+    if entry_count == 0 {
+        draw_text(
+            buffer,
+            area.x + 2,
+            list_y,
+            &truncate_display("Working tree clean", area.width.saturating_sub(4) as usize),
+            area.right().saturating_sub(1),
+            Style::default().fg(theme.fg_muted).bg(bg),
+        );
+        return;
+    }
+    let selected = scm.selected.min(entry_count - 1);
+    let mut row_count = 0usize;
+    let mut selected_row = 0usize;
+    let mut entry_base = 0usize;
+    for (_, changes) in &groups {
+        if changes.is_empty() {
+            continue;
+        }
+        row_count += 1;
+        let first_item_row = row_count;
+        row_count += changes.len();
+        if selected >= entry_base && selected < entry_base + changes.len() {
+            selected_row = first_item_row + (selected - entry_base);
+        }
+        entry_base += changes.len();
+    }
+    let max_start = row_count.saturating_sub(viewport_rows);
+    let start = if selected_row >= viewport_rows {
+        (selected_row + 1 - viewport_rows).min(max_start)
+    } else {
+        0
+    };
+    let visible_end = (start + viewport_rows).min(row_count);
+    let mut row_index = 0usize;
+    let mut entry_base = 0usize;
+    for (group, changes) in groups.iter().copied() {
+        if changes.is_empty() {
+            continue;
+        }
+        let section_row = row_index;
+        row_index += 1;
+        if section_row >= start && section_row < visible_end {
+            let y = list_y + (section_row - start) as u16;
+            let disclosure = icons::disclosure_glyph(true, true, icon_style);
+            let title = format!("{disclosure} {} ({})", group.title(), changes.len());
+            draw_text(
+                buffer,
+                area.x + 1,
+                y,
+                &truncate_display(&title, area.width.saturating_sub(2) as usize),
+                area.right().saturating_sub(1),
+                Style::default()
+                    .fg(scm_group_color(group, theme))
+                    .bg(bg)
+                    .add_modifier(Modifier::BOLD),
+            );
+        }
+        for (local, change) in changes.iter().enumerate() {
+            let item_row = row_index;
+            row_index += 1;
+            if item_row < start || item_row >= visible_end {
+                continue;
+            }
+            let index = entry_base + local;
+            let y = list_y + (item_row - start) as u16;
+            let selected_item = index == selected;
+            let focused = view.focus == Focus::Explorer;
+            let row_rect = Rect::new(area.x, y, area.width, 1);
+            let row_bg = if selected_item {
+                if focused {
+                    theme.bg_selection
+                } else {
+                    theme.bg_hover
+                }
+            } else {
+                bg
+            };
+            fill(buffer, row_rect, Style::default().bg(row_bg));
+            let action_width = 2.min(area.width.saturating_sub(1));
+            let content_right = area.right().saturating_sub(action_width);
+            hits.push(
+                HitTarget::ScmFile { index },
+                Rect::new(area.x, y, area.width.saturating_sub(action_width), 1),
+            );
+            if selected_item
+                && focused
+                && let Some(cell) = buffer.cell_mut((area.x, y))
+            {
+                cell.set_symbol("▎")
+                    .set_style(Style::default().fg(theme.fg_accent).bg(row_bg));
+            }
+            let badge = change.status.symbol();
+            draw_text(
+                buffer,
+                area.x + 1,
+                y,
+                badge,
+                content_right,
+                Style::default()
+                    .fg(scm_change_color(change.status, theme))
+                    .bg(row_bg)
+                    .add_modifier(Modifier::BOLD),
+            );
+            let path_text = change.path.to_string_lossy();
+            let (dir, name) = match path_text.rfind('/') {
+                Some(position) => (&path_text[..position], &path_text[position + 1..]),
+                None => ("", path_text.as_ref()),
+            };
+            let mut x = area.x.saturating_add(3);
+            if x < content_right {
+                let available = content_right.saturating_sub(x) as usize;
+                let name_text = truncate_display(name, available);
+                let name_width = UnicodeWidthStr::width(name_text.as_str()) as u16;
+                draw_text(
+                    buffer,
+                    x,
+                    y,
+                    &name_text,
+                    content_right,
+                    Style::default()
+                        .fg(if selected_item {
+                            theme.fg_bright
+                        } else {
+                            theme.fg_primary
+                        })
+                        .bg(row_bg),
+                );
+                x = x.saturating_add(name_width);
+                if x + 1 < content_right && !dir.is_empty() {
+                    x = x.saturating_add(1);
+                    let available = content_right.saturating_sub(x) as usize;
+                    let dir_text = truncate_display(dir, available);
+                    draw_text(
+                        buffer,
+                        x,
+                        y,
+                        &dir_text,
+                        content_right,
+                        Style::default().fg(theme.muted_on(row_bg)).bg(row_bg),
+                    );
+                }
+            }
+            if action_width > 0 {
+                let action_rect = Rect::new(content_right, y, action_width, 1);
+                let (glyph, color) = if group.is_staged() {
+                    (icons::scm_unstage_icon(icon_style), theme.muted_on(row_bg))
+                } else {
+                    (icons::scm_stage_icon(icon_style), theme.accent_green)
+                };
+                let glyph_width = UnicodeWidthStr::width(glyph) as u16;
+                let action_x = content_right + action_width.saturating_sub(glyph_width) / 2;
+                draw_text(
+                    buffer,
+                    action_x,
+                    y,
+                    glyph,
+                    area.right(),
+                    Style::default()
+                        .fg(color)
+                        .bg(row_bg)
+                        .add_modifier(Modifier::BOLD),
+                );
+                hits.push(HitTarget::ScmStageAction { index }, action_rect);
+            }
+        }
+        entry_base += changes.len();
+    }
+}
 fn review_pending_marker(view: &View<'_>, path: &Path, is_dir: bool) -> bool {
     let Some(review) = view.review.as_ref() else {
         return false;
@@ -1457,6 +2009,21 @@ fn render_editor(
 
     let focused = view.focus == Focus::Editor && view.active_group == group;
     let is_active_group = view.active_group == group;
+    if is_active_group
+        && let Some(pane) = view.review.as_ref().and_then(|review| review.diff.as_ref())
+    {
+        let mut body = content;
+        if let Some(find_bar) = view.find_bar.as_ref() {
+            let used = crate::m3_render::render_find_bar(buffer, body, theme, find_bar, hits);
+            body.y = body.y.saturating_add(used);
+            body.height = body.height.saturating_sub(used);
+            if body.height == 0 || body.width == 0 {
+                return None;
+            }
+        }
+        crate::review_render::render_diff_view(buffer, body, theme, pane, hits);
+        return None;
+    }
     let active = active_tab.and_then(|index| tabs.get(index));
     match active {
         Some(tab) => {
@@ -2464,7 +3031,7 @@ pub(crate) fn render_document_line(
         } else if let Some(cell) = buffer.cell_mut((x, y)) {
             cell.set_style(
                 Style::default()
-                    .fg(inverse_text_color(theme, theme.bg_editor))
+                    .fg(inverse_text_color(theme, theme.fg_primary))
                     .bg(theme.fg_primary),
             );
         }
@@ -2607,7 +3174,12 @@ fn render_dock_tabs(
         return;
     }
     fill(buffer, area, Style::default().bg(theme.bg_tab_inactive));
-    let sessions = view.terminals.sessions();
+    let sessions: Vec<_> = view
+        .terminals
+        .sessions()
+        .iter()
+        .filter(|session| Some(session.id()) != view.panel_terminal)
+        .collect();
     let active_index = view
         .active_terminal
         .and_then(|id| sessions.iter().position(|session| session.id() == id));
@@ -2750,16 +3322,50 @@ fn render_dock_tabs(
         if x < rect.right() {
             x = x.saturating_add(1);
         }
-        let name_limit = rect.right().saturating_sub(2).saturating_sub(x) as usize;
+        let close_x = rect.right().saturating_sub(2);
+        let content_end = close_x;
+        let progress = if content_end > x {
+            let snapshot = session.snapshot();
+            dock_tab_progress(&snapshot, theme, content_end.saturating_sub(x))
+        } else {
+            None
+        };
+        let (name_end, progress_draw) = match progress {
+            Some((text, color)) => {
+                let width = UnicodeWidthStr::width(text.as_str()) as u16;
+                let indicator_x = content_end.saturating_sub(width);
+                let name_end = if indicator_x > x {
+                    indicator_x.saturating_sub(1)
+                } else {
+                    x
+                };
+                (name_end, Some((text, color, indicator_x)))
+            }
+            None => (content_end, None),
+        };
+        let name_limit = name_end.saturating_sub(x) as usize;
         let name = truncate_display(session.name(), name_limit);
         draw_text(
             buffer,
             x,
             rect.y,
             &name,
-            rect.right().saturating_sub(2),
+            name_end,
             Style::default().fg(fg).bg(bg),
         );
+        if let Some((text, color, indicator_x)) = progress_draw {
+            draw_text(
+                buffer,
+                indicator_x,
+                rect.y,
+                &text,
+                content_end,
+                Style::default()
+                    .fg(color)
+                    .bg(bg)
+                    .add_modifier(Modifier::BOLD),
+            );
+        }
         if rect.width >= 2 {
             draw_text(
                 buffer,
@@ -2841,6 +3447,27 @@ fn render_dock_tabs(
             hits,
         );
     }
+}
+
+fn dock_tab_progress(
+    snapshot: &TerminalSnapshot,
+    theme: &Theme,
+    available_width: u16,
+) -> Option<(String, Color)> {
+    let full = terminal_progress_badge(snapshot, theme, ProgressBadgeLevel::Full)?;
+    let full_width = UnicodeWidthStr::width(full.0.as_str()) as u16;
+    if available_width >= full_width.saturating_add(4) {
+        return Some(full);
+    }
+    if let Some(percent) = terminal_progress_badge(snapshot, theme, ProgressBadgeLevel::Percent) {
+        let width = UnicodeWidthStr::width(percent.0.as_str()) as u16;
+        if available_width >= width.saturating_add(3) {
+            return Some(percent);
+        }
+    }
+    let glyph = terminal_progress_badge(snapshot, theme, ProgressBadgeLevel::Glyph)?;
+    let width = UnicodeWidthStr::width(glyph.0.as_str()) as u16;
+    (available_width >= width).then_some(glyph)
 }
 
 fn draw_dock_action_button(
@@ -2927,7 +3554,7 @@ fn terminal_cell_style(cell: &SnapCell, theme: &Theme) -> Style {
 }
 
 #[allow(clippy::too_many_arguments)]
-fn render_terminal_snapshot(
+pub(crate) fn render_terminal_snapshot(
     buffer: &mut Buffer,
     area: Rect,
     theme: &Theme,
@@ -3098,18 +3725,302 @@ fn render_terminal_snapshot(
     }
 }
 
-fn render_status_bar(buffer: &mut Buffer, layout: &Layout, theme: &Theme, view: &View<'_>) {
-    let area = layout.status;
-    if area.width == 0 || area.height == 0 {
-        return;
-    }
-    fill(
-        buffer,
-        area,
-        Style::default().bg(theme.bg_status).fg(theme.fg_muted),
-    );
+const PROGRESS_BAR_CELLS: usize = 6;
+const BUSY_GLYPH: &str = "◐";
+const STATUS_SEPARATOR: &str = " │ ";
+const STATUS_SEPARATOR_WIDTH: usize = 3;
 
-    let mut segments: Vec<(String, Style)> = Vec::new();
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ProgressBadgeLevel {
+    Full,
+    Percent,
+    Glyph,
+}
+
+#[derive(Debug, Clone)]
+struct StatusPiece {
+    text: String,
+    style: Style,
+}
+
+#[derive(Debug, Clone)]
+struct StatusSlot {
+    pieces: Vec<StatusPiece>,
+    width: u16,
+}
+
+impl StatusSlot {
+    fn from_pieces(pieces: Vec<StatusPiece>) -> Self {
+        let width = pieces
+            .iter()
+            .map(|piece| UnicodeWidthStr::width(piece.text.as_str()) as u16)
+            .sum();
+        Self { pieces, width }
+    }
+}
+
+struct StatusSegment {
+    text: String,
+    style: Style,
+    /// Lower values are kept first when the left side runs out of room.
+    priority: u8,
+}
+
+fn progress_bar_text(percent: u8) -> String {
+    let percent = percent.min(100) as usize;
+    let filled = ((percent * PROGRESS_BAR_CELLS) + 50) / 100;
+    let filled = filled.min(PROGRESS_BAR_CELLS);
+    let mut out = String::with_capacity(PROGRESS_BAR_CELLS * 3);
+    for index in 0..PROGRESS_BAR_CELLS {
+        out.push(if index < filled { '█' } else { '░' });
+    }
+    out
+}
+
+fn progress_badge_color(state: ProgressState, theme: &Theme) -> Color {
+    match state {
+        ProgressState::Normal => theme.accent_green,
+        ProgressState::Warning => theme.accent_amber,
+        ProgressState::Error => theme.diag_error,
+        ProgressState::Indeterminate => theme.accent_blue,
+    }
+}
+
+/// Progress / busy badge for a terminal snapshot. `level` degrades the badge
+/// from a mini bar plus percent to a percent label or a single glyph.
+fn terminal_progress_badge(
+    snapshot: &TerminalSnapshot,
+    theme: &Theme,
+    level: ProgressBadgeLevel,
+) -> Option<(String, Color)> {
+    if let Some(progress) = snapshot.progress {
+        let color = progress_badge_color(progress.state, theme);
+        let text = match progress.state {
+            ProgressState::Indeterminate => match level {
+                ProgressBadgeLevel::Glyph => "›".to_owned(),
+                ProgressBadgeLevel::Full | ProgressBadgeLevel::Percent => "›››".to_owned(),
+            },
+            ProgressState::Normal | ProgressState::Warning | ProgressState::Error => {
+                let percent = progress.percent.unwrap_or(0).min(100);
+                match level {
+                    ProgressBadgeLevel::Full => {
+                        format!("{} {}%", progress_bar_text(percent), percent)
+                    }
+                    ProgressBadgeLevel::Percent => format!("{percent}%"),
+                    ProgressBadgeLevel::Glyph => "█".to_owned(),
+                }
+            }
+        };
+        Some((text, color))
+    } else if snapshot.shell.command_running {
+        Some((BUSY_GLYPH.to_owned(), theme.fg_accent))
+    } else {
+        None
+    }
+}
+
+fn terminal_slot(
+    view: &View<'_>,
+    theme: &Theme,
+    level: ProgressBadgeLevel,
+    name_max: Option<usize>,
+) -> StatusSlot {
+    let Some(session) = view
+        .active_terminal
+        .and_then(|id| view.terminals.session(id))
+    else {
+        return StatusSlot::from_pieces(vec![StatusPiece {
+            text: " AI: none ".to_owned(),
+            style: Style::default().fg(theme.fg_muted).bg(theme.bg_status),
+        }]);
+    };
+    let state = activity_for(view, session.id());
+    let snapshot = session.snapshot();
+    let base_style = Style::default()
+        .fg(theme.fg_bright)
+        .bg(theme.bg_tab_active)
+        .add_modifier(active_emphasis(theme));
+    let icon = if session.icon().is_empty() {
+        ""
+    } else {
+        session.icon()
+    };
+    let name = match name_max {
+        Some(max) => truncate_display(session.name(), max),
+        None => session.name().to_owned(),
+    };
+    let mut pieces = vec![
+        StatusPiece {
+            text: " ".to_owned(),
+            style: base_style,
+        },
+        StatusPiece {
+            text: state.glyph().to_owned(),
+            style: base_style.fg(activity_color(state, theme)),
+        },
+        StatusPiece {
+            text: format!(" {icon} {name}"),
+            style: base_style,
+        },
+    ];
+    if let Some((badge, color)) = terminal_progress_badge(&snapshot, theme, level) {
+        pieces.push(StatusPiece {
+            text: format!(" {badge}"),
+            style: base_style.fg(color),
+        });
+    }
+    pieces.push(StatusPiece {
+        text: " ".to_owned(),
+        style: base_style,
+    });
+    StatusSlot::from_pieces(pieces)
+}
+
+fn terminal_badge_levels(snapshot: &TerminalSnapshot) -> &'static [ProgressBadgeLevel] {
+    if snapshot.progress.is_some() {
+        &[
+            ProgressBadgeLevel::Full,
+            ProgressBadgeLevel::Percent,
+            ProgressBadgeLevel::Glyph,
+        ]
+    } else {
+        &[ProgressBadgeLevel::Full]
+    }
+}
+
+fn terminal_natural_slot(view: &View<'_>, theme: &Theme, max_width: u16) -> Option<StatusSlot> {
+    if max_width == 0 {
+        return None;
+    }
+    let Some(session) = view
+        .active_terminal
+        .and_then(|id| view.terminals.session(id))
+    else {
+        let slot = terminal_slot(view, theme, ProgressBadgeLevel::Full, None);
+        return (slot.width <= max_width).then_some(slot);
+    };
+    let snapshot = session.snapshot();
+    for &level in terminal_badge_levels(&snapshot) {
+        let slot = terminal_slot(view, theme, level, None);
+        if slot.width <= max_width {
+            return Some(slot);
+        }
+    }
+    None
+}
+
+fn terminal_truncated_slot(view: &View<'_>, theme: &Theme, max_width: u16) -> Option<StatusSlot> {
+    if max_width == 0 {
+        return None;
+    }
+    let Some(session) = view
+        .active_terminal
+        .and_then(|id| view.terminals.session(id))
+    else {
+        if max_width < 4 {
+            return None;
+        }
+        let text = truncate_display("AI: none", max_width as usize);
+        return Some(StatusSlot::from_pieces(vec![StatusPiece {
+            text,
+            style: Style::default().fg(theme.fg_muted).bg(theme.bg_status),
+        }]));
+    };
+    let snapshot = session.snapshot();
+    for &level in terminal_badge_levels(&snapshot) {
+        let overhead = terminal_slot(view, theme, level, Some(0)).width;
+        if max_width > overhead {
+            let name_budget = (max_width - overhead) as usize;
+            let slot = terminal_slot(view, theme, level, Some(name_budget));
+            if slot.width <= max_width {
+                return Some(slot);
+            }
+        }
+    }
+    None
+}
+
+fn terminal_minimal_slot(view: &View<'_>, theme: &Theme, max_width: u16) -> Option<StatusSlot> {
+    if max_width == 0 {
+        return None;
+    }
+    let Some(session) = view
+        .active_terminal
+        .and_then(|id| view.terminals.session(id))
+    else {
+        let text = truncate_display("AI: none", max_width as usize);
+        return (!text.is_empty()).then(|| {
+            StatusSlot::from_pieces(vec![StatusPiece {
+                text,
+                style: Style::default().fg(theme.fg_muted).bg(theme.bg_status),
+            }])
+        });
+    };
+    let glyph = activity_for(view, session.id()).glyph();
+    let raw = format!(" {glyph} {}", session.name());
+    let text = truncate_display(&raw, max_width as usize);
+    if text.is_empty() {
+        return None;
+    }
+    let style = Style::default()
+        .fg(theme.fg_bright)
+        .bg(theme.bg_tab_active)
+        .add_modifier(active_emphasis(theme));
+    Some(StatusSlot::from_pieces(vec![StatusPiece { text, style }]))
+}
+
+fn fit_terminal_slot(view: &View<'_>, theme: &Theme, max_width: u16) -> Option<StatusSlot> {
+    terminal_natural_slot(view, theme, max_width)
+        .or_else(|| terminal_truncated_slot(view, theme, max_width))
+        .or_else(|| terminal_minimal_slot(view, theme, max_width))
+}
+
+fn focus_capsule(view: &View<'_>) -> Option<(&'static str, &'static str)> {
+    if view.focus == Focus::AiDock {
+        Some((" AI FOCUS · Alt+←/→ ", " AI "))
+    } else if view.output.focused {
+        Some((" OUTPUT FOCUS ", " OUT "))
+    } else if view
+        .code_intel
+        .as_ref()
+        .is_some_and(|intel| intel.problems_focused)
+    {
+        Some((" PROBLEMS FOCUS ", " PROB "))
+    } else if view.panel_terminal_focused {
+        Some((" TERMINAL FOCUS ", " TERM "))
+    } else if view.scm.as_ref().is_some_and(|scm| scm.commit_focused) {
+        Some((" SCM COMMIT FOCUS ", " SCM "))
+    } else {
+        None
+    }
+}
+
+fn status_pill_style(theme: &Theme) -> Style {
+    let background = theme.fg_accent;
+    Style::default()
+        .fg(inverse_text_color(theme, background))
+        .bg(background)
+        .add_modifier(Modifier::BOLD)
+}
+
+fn build_status_segments(view: &View<'_>, theme: &Theme) -> Vec<StatusSegment> {
+    const PRIORITY_CONTEXT: u8 = 0;
+    const PRIORITY_CURSOR: u8 = 1;
+    const PRIORITY_DIAGNOSTICS: u8 = 2;
+    const PRIORITY_LSP: u8 = 3;
+    const PRIORITY_REVIEW: u8 = 4;
+    const PRIORITY_META: u8 = 5;
+
+    let mut segments = Vec::new();
+    let git_diff = view.review.as_ref().and_then(|review| {
+        review.diff.as_ref().and_then(|diff| match diff.kind {
+            DiffPaneKind::Git {
+                old_label,
+                new_label,
+            } => Some((diff, old_label, new_label)),
+            DiffPaneKind::Review => None,
+        })
+    });
     let active_status_tab = if view.active_group == 1 {
         view.secondary_editor
             .as_ref()
@@ -3117,34 +4028,74 @@ fn render_status_bar(buffer: &mut Buffer, layout: &Layout, theme: &Theme, view: 
     } else {
         view.active_tab.and_then(|index| view.tabs.get(index))
     };
-    match active_status_tab {
-        Some(tab) => {
-            let document = tab.document;
-            let dirty = if document.is_dirty() { " ●" } else { "" };
-            segments.push((
-                format!("{}{}", document.file_name(), dirty),
-                Style::default().fg(theme.fg_primary).bg(theme.bg_status),
-            ));
-            segments.push(("UTF-8".to_owned(), status_muted(theme)));
-            segments.push((document.language().label().to_owned(), status_muted(theme)));
-            let cursor = document.cursor();
-            segments.push((
-                format!("Ln {}, Col {}", cursor.line + 1, cursor.col + 1),
-                status_muted(theme),
-            ));
+    if let Some((diff, _, _)) = git_diff {
+        if diff.relative_path.is_empty() {
+            segments.push(StatusSegment {
+                text: format!("Diff: {}", diff.file_name),
+                style: Style::default().fg(theme.fg_primary).bg(theme.bg_status),
+                priority: PRIORITY_CONTEXT,
+            });
+        } else {
+            segments.push(StatusSegment {
+                text: format!("Diff: {}", diff.relative_path),
+                style: Style::default().fg(theme.fg_primary).bg(theme.bg_status),
+                priority: PRIORITY_CONTEXT,
+            });
         }
-        None => {
-            segments.push((
-                "Kurode".to_owned(),
-                Style::default()
-                    .fg(theme.fg_accent)
-                    .bg(theme.bg_status)
-                    .add_modifier(Modifier::BOLD),
-            ));
-            segments.push((
-                format!("Workspace: {}", view.workspace_name),
-                status_muted(theme),
-            ));
+        if let Some(tab) = active_status_tab {
+            segments.push(StatusSegment {
+                text: "UTF-8".to_owned(),
+                style: status_muted(theme),
+                priority: PRIORITY_META,
+            });
+            segments.push(StatusSegment {
+                text: tab.document.language().label().to_owned(),
+                style: status_muted(theme),
+                priority: PRIORITY_META,
+            });
+        }
+    } else {
+        match active_status_tab {
+            Some(tab) => {
+                let document = tab.document;
+                let dirty = if document.is_dirty() { " ●" } else { "" };
+                segments.push(StatusSegment {
+                    text: format!("{}{}", document.file_name(), dirty),
+                    style: Style::default().fg(theme.fg_primary).bg(theme.bg_status),
+                    priority: PRIORITY_CONTEXT,
+                });
+                segments.push(StatusSegment {
+                    text: "UTF-8".to_owned(),
+                    style: status_muted(theme),
+                    priority: PRIORITY_META,
+                });
+                segments.push(StatusSegment {
+                    text: document.language().label().to_owned(),
+                    style: status_muted(theme),
+                    priority: PRIORITY_META,
+                });
+                let cursor = document.cursor();
+                segments.push(StatusSegment {
+                    text: format!("Ln {}, Col {}", cursor.line + 1, cursor.col + 1),
+                    style: status_muted(theme),
+                    priority: PRIORITY_CURSOR,
+                });
+            }
+            None => {
+                segments.push(StatusSegment {
+                    text: "Kurode".to_owned(),
+                    style: Style::default()
+                        .fg(theme.fg_accent)
+                        .bg(theme.bg_status)
+                        .add_modifier(Modifier::BOLD),
+                    priority: PRIORITY_CONTEXT,
+                });
+                segments.push(StatusSegment {
+                    text: format!("Workspace: {}", view.workspace_name),
+                    style: status_muted(theme),
+                    priority: PRIORITY_CURSOR,
+                });
+            }
         }
     }
     if let Some(intel) = view.code_intel.as_ref() {
@@ -3159,7 +4110,11 @@ fn render_status_bar(buffer: &mut Buffer, layout: &Layout, theme: &Theme, view: 
                 } else {
                     status_muted(theme)
                 };
-                segments.push((format!("✖ {}", counts.errors), error_style));
+                segments.push(StatusSegment {
+                    text: format!("✖ {}", counts.errors),
+                    style: error_style,
+                    priority: PRIORITY_DIAGNOSTICS,
+                });
                 let warning_style = if counts.warnings > 0 {
                     Style::default()
                         .fg(theme.diag_warning)
@@ -3168,12 +4123,17 @@ fn render_status_bar(buffer: &mut Buffer, layout: &Layout, theme: &Theme, view: 
                 } else {
                     status_muted(theme)
                 };
-                segments.push((format!("⚠ {}", counts.warnings), warning_style));
+                segments.push(StatusSegment {
+                    text: format!("⚠ {}", counts.warnings),
+                    style: warning_style,
+                    priority: PRIORITY_DIAGNOSTICS,
+                });
                 if counts.infos > 0 {
-                    segments.push((
-                        format!("ℹ {}", counts.infos),
-                        Style::default().fg(theme.diag_info).bg(theme.bg_status),
-                    ));
+                    segments.push(StatusSegment {
+                        text: format!("ℹ {}", counts.infos),
+                        style: Style::default().fg(theme.diag_info).bg(theme.bg_status),
+                        priority: PRIORITY_DIAGNOSTICS,
+                    });
                 }
             }
         }
@@ -3192,104 +4152,242 @@ fn render_status_bar(buffer: &mut Buffer, layout: &Layout, theme: &Theme, view: 
                     Style::default().fg(theme.diag_error).bg(theme.bg_status),
                 ),
             };
-            segments.push((text, style));
+            segments.push(StatusSegment {
+                text,
+                style,
+                priority: PRIORITY_LSP,
+            });
         }
     }
     if let Some(review) = view.review.as_ref() {
-        let mode = match review.mode {
-            ReviewMode::Passive => "Passive",
-            ReviewMode::Interactive => "Interactive",
-        };
-        let hunks = review.hunks.len();
-        let plural = if hunks == 1 { "" } else { "s" };
-        let style = if hunks > 0 {
-            Style::default()
-                .fg(theme.accent_amber)
-                .bg(theme.bg_status)
-                .add_modifier(Modifier::BOLD)
-        } else if review.mode == ReviewMode::Interactive {
-            Style::default().fg(theme.accent_purple).bg(theme.bg_status)
+        if let Some((_, old_label, new_label)) = git_diff {
+            segments.push(StatusSegment {
+                text: format!("Git Diff: {old_label} → {new_label}"),
+                style: Style::default().fg(theme.accent_purple).bg(theme.bg_status),
+                priority: PRIORITY_REVIEW,
+            });
         } else {
-            status_muted(theme)
-        };
-        segments.push((format!("Review: {mode} · {hunks} hunk{plural}"), style));
+            let mode = match review.mode {
+                ReviewMode::Passive => "Passive",
+                ReviewMode::Interactive => "Interactive",
+            };
+            let hunks = review.hunks.len();
+            let plural = if hunks == 1 { "" } else { "s" };
+            let style = if hunks > 0 {
+                Style::default()
+                    .fg(theme.accent_amber)
+                    .bg(theme.bg_status)
+                    .add_modifier(Modifier::BOLD)
+            } else if review.mode == ReviewMode::Interactive {
+                Style::default().fg(theme.accent_purple).bg(theme.bg_status)
+            } else {
+                status_muted(theme)
+            };
+            segments.push(StatusSegment {
+                text: format!("Review: {mode} · {hunks} hunk{plural}"),
+                style,
+                priority: PRIORITY_REVIEW,
+            });
+        }
     }
     if view.secondary_editor.is_some() {
-        segments.push((
-            format!("Pane {}/2", view.active_group.min(1) + 1),
-            status_muted(theme),
-        ));
+        segments.push(StatusSegment {
+            text: format!("Pane {}/2", view.active_group.min(1) + 1),
+            style: status_muted(theme),
+            priority: PRIORITY_META,
+        });
     }
+    segments
+}
 
+fn status_segments_width(segments: &[StatusSegment]) -> usize {
+    if segments.is_empty() {
+        return 0;
+    }
+    let text_width: usize = segments
+        .iter()
+        .map(|segment| UnicodeWidthStr::width(segment.text.as_str()))
+        .sum();
+    text_width + (segments.len() - 1) * STATUS_SEPARATOR_WIDTH
+}
+
+fn render_status_segments(
+    buffer: &mut Buffer,
+    start_x: u16,
+    y: u16,
+    budget: usize,
+    segments: &[StatusSegment],
+    theme: &Theme,
+) {
+    if segments.is_empty() || budget == 0 {
+        return;
+    }
     let separator_style = Style::default().fg(theme.border_normal).bg(theme.bg_status);
-    let mut left_x = area.x + 1;
-    let right_limit = area.right().saturating_sub(1);
-    for (index, (text, style)) in segments.iter().enumerate() {
-        if index > 0 {
-            left_x =
-                draw_status_segment(buffer, left_x, area.y, right_limit, " │ ", separator_style);
+    let full_width = u16::try_from(budget).unwrap_or(u16::MAX);
+    let full_end = start_x.saturating_add(full_width);
+    if status_segments_width(segments) <= budget {
+        // Wide screens keep every segment in its original display order.
+        let mut x = start_x;
+        for (index, segment) in segments.iter().enumerate() {
+            if index > 0 {
+                x = draw_status_segment(buffer, x, y, full_end, STATUS_SEPARATOR, separator_style);
+            }
+            x = draw_status_segment(buffer, x, y, full_end, &segment.text, segment.style);
         }
-        left_x = draw_status_segment(buffer, left_x, area.y, right_limit, text, *style);
-        if left_x >= right_limit {
+        return;
+    }
+    // Constrained widths: keep higher-priority segments first, degrade the
+    // first segment that no longer fits to an ellipsis, and stop.
+    let mut ordered: Vec<&StatusSegment> = segments.iter().collect();
+    ordered.sort_by_key(|segment| segment.priority);
+    let soft_width = budget.saturating_sub(1);
+    let soft_end = start_x.saturating_add(u16::try_from(soft_width).unwrap_or(u16::MAX));
+    let mut x = start_x;
+    for (index, segment) in ordered.iter().enumerate() {
+        let separator_width = if index > 0 { STATUS_SEPARATOR_WIDTH } else { 0 };
+        let available = soft_end.saturating_sub(x) as usize;
+        let text_width = UnicodeWidthStr::width(segment.text.as_str());
+        if separator_width + text_width <= available {
+            if index > 0 {
+                x = draw_status_segment(buffer, x, y, soft_end, STATUS_SEPARATOR, separator_style);
+            }
+            x = draw_status_segment(buffer, x, y, soft_end, &segment.text, segment.style);
+            continue;
+        }
+        let drew_marker = if separator_width > 0 && available > separator_width {
+            x = draw_status_segment(buffer, x, y, soft_end, STATUS_SEPARATOR, separator_style);
+            let remaining = soft_end.saturating_sub(x) as usize;
+            let truncated = truncate_display(&segment.text, remaining);
+            draw_status_segment(buffer, x, y, soft_end, &truncated, segment.style);
+            true
+        } else if available >= 1 {
+            if separator_width == 0 {
+                let truncated = truncate_display(&segment.text, available);
+                draw_status_segment(buffer, x, y, soft_end, &truncated, segment.style);
+            } else {
+                draw_status_segment(buffer, x, y, soft_end, "…", segment.style);
+            }
+            true
+        } else {
+            false
+        };
+        if !drew_marker && x < full_end {
+            draw_status_segment(buffer, x, y, full_end, "…", segment.style);
+        }
+        break;
+    }
+}
+
+fn draw_status_slot(buffer: &mut Buffer, mut x: u16, y: u16, max_x: u16, slot: &StatusSlot) -> u16 {
+    for piece in &slot.pieces {
+        if x >= max_x {
             break;
         }
+        x = draw_status_segment(buffer, x, y, max_x, &piece.text, piece.style);
+    }
+    x
+}
+
+fn render_status_bar(buffer: &mut Buffer, layout: &Layout, theme: &Theme, view: &View<'_>) {
+    let area = layout.status;
+    if area.width == 0 || area.height == 0 {
+        return;
+    }
+    fill(
+        buffer,
+        area,
+        Style::default().bg(theme.bg_status).fg(theme.fg_muted),
+    );
+
+    let left_start = area.x.saturating_add(1);
+    let right_end = area.right().saturating_sub(1);
+    let usable_width = right_end.saturating_sub(left_start);
+    if usable_width == 0 {
+        return;
     }
 
-    let active_terminal = view
-        .active_terminal
-        .and_then(|id| view.terminals.session(id));
-    let active_state = active_terminal
-        .map(|session| activity_for(view, session.id()))
-        .unwrap_or(ActivityState::Ready);
-    let (right_text, right_width) = match active_terminal {
-        Some(session) => {
-            let icon = if session.icon().is_empty() {
-                ""
+    // Reserve the right-side slots before drawing the left segments so they
+    // can never be overwritten. Degradation rule at narrow widths:
+    // 1. keep the focus capsule, degrading the terminal progress badge
+    //    (bar+percent -> percent -> glyph) and then truncating the session name;
+    // 2. shorten the capsule to its compact label;
+    // 3. if both still cannot fit, show the capsule alone, and if even the
+    //    compact capsule does not fit, show the (truncated) terminal status.
+    let capsule = focus_capsule(view);
+    let gap: u16 = 1;
+    let cap_full_width = capsule
+        .map(|(full, _)| UnicodeWidthStr::width(full) as u16)
+        .unwrap_or(0);
+    let cap_short_width = capsule
+        .map(|(_, short)| UnicodeWidthStr::width(short) as u16)
+        .unwrap_or(0);
+    let mut chosen_capsule: Option<(&'static str, u16)> = None;
+    let mut chosen_terminal: Option<StatusSlot> = None;
+    if let Some((full, short)) = capsule {
+        if cap_full_width <= usable_width {
+            let max_terminal = usable_width.saturating_sub(cap_full_width.saturating_add(gap));
+            if let Some(slot) = fit_terminal_slot(view, theme, max_terminal) {
+                chosen_capsule = Some((full, cap_full_width));
+                chosen_terminal = Some(slot);
+            }
+        }
+        if chosen_capsule.is_none() && cap_short_width <= usable_width {
+            let max_terminal = usable_width.saturating_sub(cap_short_width.saturating_add(gap));
+            if let Some(slot) = fit_terminal_slot(view, theme, max_terminal) {
+                chosen_capsule = Some((short, cap_short_width));
+                chosen_terminal = Some(slot);
+            }
+        }
+        if chosen_capsule.is_none() {
+            if cap_full_width <= usable_width {
+                chosen_capsule = Some((full, cap_full_width));
+            } else if cap_short_width <= usable_width {
+                chosen_capsule = Some((short, cap_short_width));
             } else {
-                session.icon()
-            };
-            let text = format!(" {} {icon} {} ", active_state.glyph(), session.name());
-            let style = Style::default()
-                .fg(theme.fg_bright)
-                .bg(theme.bg_tab_active)
-                .add_modifier(active_emphasis(theme));
-            (text, Some(style))
+                chosen_terminal = fit_terminal_slot(view, theme, usable_width);
+            }
         }
-        None => (
-            " AI: none ".to_owned(),
-            Some(Style::default().fg(theme.fg_muted).bg(theme.bg_status)),
-        ),
-    };
-    let right_width_px = UnicodeWidthStr::width(right_text.as_str()) as u16;
-    let right_x = area
-        .right()
-        .saturating_sub(right_width_px.saturating_add(1));
-    if right_x > left_x.saturating_add(1) {
-        let style = right_width.unwrap_or_else(|| status_muted(theme));
-        draw_status_segment(buffer, right_x, area.y, area.right(), &right_text, style);
-        if active_terminal.is_some()
-            && let Some(cell) = buffer.cell_mut((right_x.saturating_add(1), area.y))
-        {
-            cell.set_fg(activity_color(active_state, theme));
-        }
+    } else {
+        chosen_terminal = fit_terminal_slot(view, theme, usable_width);
     }
-    if view.focus == Focus::AiDock {
-        let pill = " AI FOCUS · Alt+←/→ ";
-        let pill_w = UnicodeWidthStr::width(pill) as u16;
-        let pill_x = right_x.saturating_sub(pill_w.saturating_add(1));
-        if pill_x > left_x.saturating_add(1) {
-            draw_status_segment(
-                buffer,
-                pill_x,
-                area.y,
-                right_x,
-                pill,
-                Style::default()
-                    .fg(inverse_text_color(theme, theme.bg_status))
-                    .bg(theme.fg_accent)
-                    .add_modifier(Modifier::BOLD),
-            );
+
+    let mut right_cursor = right_end;
+    let terminal_x = chosen_terminal.as_ref().map(|slot| {
+        let x = right_cursor.saturating_sub(slot.width);
+        right_cursor = x;
+        x
+    });
+    let capsule_x = chosen_capsule.map(|(_, width)| {
+        if chosen_terminal.is_some() {
+            right_cursor = right_cursor.saturating_sub(gap);
         }
+        let x = right_cursor.saturating_sub(width);
+        right_cursor = x;
+        x
+    });
+    let right_start = right_cursor;
+    let left_max = if right_start > left_start {
+        right_start.saturating_sub(1).max(left_start)
+    } else {
+        left_start
+    };
+    let left_budget = left_max.saturating_sub(left_start) as usize;
+    if left_budget > 0 {
+        let segments = build_status_segments(view, theme);
+        render_status_segments(buffer, left_start, area.y, left_budget, &segments, theme);
+    }
+    if let (Some(slot), Some(x)) = (chosen_terminal.as_ref(), terminal_x) {
+        draw_status_slot(buffer, x, area.y, right_end, slot);
+    }
+    if let (Some((text, width)), Some(x)) = (chosen_capsule, capsule_x) {
+        draw_status_segment(
+            buffer,
+            x,
+            area.y,
+            x.saturating_add(width),
+            text,
+            status_pill_style(theme),
+        );
     }
 }
 
@@ -3464,7 +4562,7 @@ fn render_overlay(
                     y,
                     &item.hint,
                     row_rect.right().saturating_sub(1),
-                    Style::default().fg(theme.fg_muted).bg(bg),
+                    Style::default().fg(theme.muted_on(bg)).bg(bg),
                 );
             }
             if is_selected {
@@ -3643,14 +4741,14 @@ fn terminal_bg_color(theme: &Theme) -> Color {
 }
 
 /// Foreground color for text drawn on an inverted/accent background. When the
-/// theme's pane background is transparent (`Color::Reset`), fall back to a dark
-/// ink so highlighted text stays readable regardless of host terminal color.
+/// background is `Color::Reset`, fall back to a dark ink so highlighted text
+/// stays readable regardless of host terminal color; otherwise pick a readable
+/// contrast color based on the actual drawn background.
 pub(crate) fn inverse_text_color(theme: &Theme, background: Color) -> Color {
-    let _ = theme;
     if background == Color::Reset {
         Color::Rgb(0x0a, 0x0a, 0x0a)
     } else {
-        background
+        theme.contrast_text_color(background)
     }
 }
 
@@ -3788,6 +4886,32 @@ pub(crate) fn truncate_display(text: &str, max_width: usize) -> String {
     out
 }
 
+/// Keep the trailing part of `text` when it exceeds `max_width`, prefixed by
+/// an ellipsis so typing at the end of a long commit message stays visible.
+fn truncate_tail_display(text: &str, max_width: usize) -> String {
+    if max_width == 0 {
+        return String::new();
+    }
+    if UnicodeWidthStr::width(text) <= max_width {
+        return text.to_owned();
+    }
+    if max_width == 1 {
+        return "…".to_owned();
+    }
+    let budget = max_width - 1;
+    let mut width = 0;
+    let mut start = text.len();
+    for (index, grapheme) in text.grapheme_indices(true).rev() {
+        let grapheme_width = UnicodeWidthStr::width(grapheme);
+        if width + grapheme_width > budget {
+            break;
+        }
+        width += grapheme_width;
+        start = index;
+    }
+    format!("…{}", &text[start..])
+}
+
 fn rect_contains(rect: Rect, x: u16, y: u16) -> bool {
     x >= rect.x && x < rect.right() && y >= rect.y && y < rect.bottom()
 }
@@ -3801,8 +4925,8 @@ mod tests {
     use kurode_core::{Document, FileTree, Focus};
     use kurode_syntax::{SyntaxLanguage, SyntaxState};
     use kurode_term::{
-        CursorShape, ExitInfo, RgbColor, SnapCell, SnapCursor, SnapFlags, TerminalManager,
-        TerminalSnapshot,
+        CursorShape, ExitInfo, ProgressState, RgbColor, ShellIntegration, SnapCell, SnapCursor,
+        SnapFlags, TerminalManager, TerminalProgress, TerminalSnapshot,
     };
     use ratatui::Terminal;
     use ratatui::backend::TestBackend;
@@ -3862,6 +4986,11 @@ mod tests {
         let view = View {
             top_bar: TopBarView::default(),
             bottom_panel_tab: BottomPanelTab::default(),
+            output: OutputView::default(),
+            panel_terminal: None,
+            panel_terminal_focused: false,
+            sidebar_view: SidebarView::Explorer,
+            scm: None,
             focus: Focus::Explorer,
             config: &config,
             workspace_name: &tree.root_name(),
@@ -3944,6 +5073,11 @@ mod tests {
         let view = View {
             top_bar: TopBarView::default(),
             bottom_panel_tab: BottomPanelTab::default(),
+            output: OutputView::default(),
+            panel_terminal: None,
+            panel_terminal_focused: false,
+            sidebar_view: SidebarView::Explorer,
+            scm: None,
             focus: Focus::Editor,
             config: &config,
             workspace_name: &tree.root_name(),
@@ -4001,6 +5135,11 @@ mod tests {
         let view = View {
             top_bar: TopBarView::default(),
             bottom_panel_tab: BottomPanelTab::default(),
+            output: OutputView::default(),
+            panel_terminal: None,
+            panel_terminal_focused: false,
+            sidebar_view: SidebarView::Explorer,
+            scm: None,
             focus: Focus::Editor,
             config: &config,
             workspace_name: &tree.root_name(),
@@ -4039,6 +5178,11 @@ mod tests {
         let modal_view = View {
             top_bar: TopBarView::default(),
             bottom_panel_tab: BottomPanelTab::default(),
+            output: OutputView::default(),
+            panel_terminal: None,
+            panel_terminal_focused: false,
+            sidebar_view: SidebarView::Explorer,
+            scm: None,
             overlay: Some(&overlay),
             ..view
         };
@@ -4088,6 +5232,11 @@ mod tests {
         let view = View {
             top_bar: TopBarView::default(),
             bottom_panel_tab: BottomPanelTab::default(),
+            output: OutputView::default(),
+            panel_terminal: None,
+            panel_terminal_focused: false,
+            sidebar_view: SidebarView::Explorer,
+            scm: None,
             focus: Focus::Editor,
             config: &config,
             workspace_name: &tree.root_name(),
@@ -4297,6 +5446,11 @@ mod tests {
         let view = View {
             top_bar: TopBarView::default(),
             bottom_panel_tab: BottomPanelTab::default(),
+            output: OutputView::default(),
+            panel_terminal: None,
+            panel_terminal_focused: false,
+            sidebar_view: SidebarView::Explorer,
+            scm: None,
             focus: Focus::AiDock,
             config: &config,
             workspace_name: &tree.root_name(),
@@ -4370,6 +5524,11 @@ mod tests {
         let view = View {
             top_bar: TopBarView::default(),
             bottom_panel_tab: BottomPanelTab::default(),
+            output: OutputView::default(),
+            panel_terminal: None,
+            panel_terminal_focused: false,
+            sidebar_view: SidebarView::Explorer,
+            scm: None,
             focus: Focus::Editor,
             config: &config,
             workspace_name: &tree.root_name(),
@@ -4501,6 +5660,11 @@ mod tests {
         let view = View {
             top_bar: TopBarView::default(),
             bottom_panel_tab: BottomPanelTab::default(),
+            output: OutputView::default(),
+            panel_terminal: None,
+            panel_terminal_focused: false,
+            sidebar_view: SidebarView::Explorer,
+            scm: None,
             focus: Focus::Editor,
             config: &config,
             workspace_name: &tree.root_name(),
@@ -4604,6 +5768,11 @@ mod tests {
         let view = View {
             top_bar: TopBarView::default(),
             bottom_panel_tab: BottomPanelTab::default(),
+            output: OutputView::default(),
+            panel_terminal: None,
+            panel_terminal_focused: false,
+            sidebar_view: SidebarView::Explorer,
+            scm: None,
             focus: Focus::Editor,
             config: &config,
             workspace_name: &tree.root_name(),
@@ -4659,6 +5828,11 @@ mod tests {
         let conflict_view = View {
             top_bar: TopBarView::default(),
             bottom_panel_tab: BottomPanelTab::default(),
+            output: OutputView::default(),
+            panel_terminal: None,
+            panel_terminal_focused: false,
+            sidebar_view: SidebarView::Explorer,
+            scm: None,
             focus: Focus::Editor,
             config: &config,
             workspace_name: &tree.root_name(),
@@ -4740,11 +5914,17 @@ mod tests {
                     selected_hunk: 0,
                     layout,
                     scroll: 0,
+                    kind: DiffPaneKind::Review,
                 }),
             };
             let view = View {
                 top_bar: TopBarView::default(),
                 bottom_panel_tab: BottomPanelTab::default(),
+                output: OutputView::default(),
+                panel_terminal: None,
+                panel_terminal_focused: false,
+                sidebar_view: SidebarView::Explorer,
+                scm: None,
                 focus: Focus::Editor,
                 config: &config,
                 workspace_name: &tree.root_name(),
@@ -4824,11 +6004,17 @@ mod tests {
                 selected_hunk: 0,
                 layout: DiffLayout::Unified,
                 scroll: 0,
+                kind: DiffPaneKind::Review,
             }),
         };
         let view = View {
             top_bar: TopBarView::default(),
             bottom_panel_tab: BottomPanelTab::default(),
+            output: OutputView::default(),
+            panel_terminal: None,
+            panel_terminal_focused: false,
+            sidebar_view: SidebarView::Explorer,
+            scm: None,
             focus: Focus::Editor,
             config: &config,
             workspace_name: &tree.root_name(),
@@ -4881,6 +6067,11 @@ mod tests {
         let view = View {
             top_bar: TopBarView::default(),
             bottom_panel_tab: BottomPanelTab::default(),
+            output: OutputView::default(),
+            panel_terminal: None,
+            panel_terminal_focused: false,
+            sidebar_view: SidebarView::Explorer,
+            scm: None,
             focus: Focus::Explorer,
             config: &config,
             workspace_name: &tree.root_name(),
@@ -4982,6 +6173,11 @@ mod tests {
         let view = View {
             top_bar: TopBarView::default(),
             bottom_panel_tab: BottomPanelTab::default(),
+            output: OutputView::default(),
+            panel_terminal: None,
+            panel_terminal_focused: false,
+            sidebar_view: SidebarView::Explorer,
+            scm: None,
             focus: Focus::Editor,
             config: &config,
             workspace_name: &tree.root_name(),
@@ -5043,11 +6239,17 @@ mod tests {
                 selected_hunk: 0,
                 layout: DiffLayout::Unified,
                 scroll: 36,
+                kind: DiffPaneKind::Review,
             }),
         };
         let scrolled_view = View {
             top_bar: TopBarView::default(),
             bottom_panel_tab: BottomPanelTab::default(),
+            output: OutputView::default(),
+            panel_terminal: None,
+            panel_terminal_focused: false,
+            sidebar_view: SidebarView::Explorer,
+            scm: None,
             focus: Focus::Editor,
             config: &config,
             workspace_name: &tree.root_name(),
@@ -5134,6 +6336,11 @@ mod tests {
         let view = View {
             top_bar: TopBarView::default(),
             bottom_panel_tab: BottomPanelTab::default(),
+            output: OutputView::default(),
+            panel_terminal: None,
+            panel_terminal_focused: false,
+            sidebar_view: SidebarView::Explorer,
+            scm: None,
             focus: Focus::Editor,
             config: &config,
             workspace_name: &tree.root_name(),
@@ -5200,6 +6407,11 @@ mod tests {
         let inline_view = View {
             top_bar: TopBarView::default(),
             bottom_panel_tab: BottomPanelTab::default(),
+            output: OutputView::default(),
+            panel_terminal: None,
+            panel_terminal_focused: false,
+            sidebar_view: SidebarView::Explorer,
+            scm: None,
             focus: Focus::Editor,
             config: &config,
             workspace_name: &tree.root_name(),
@@ -5305,6 +6517,11 @@ FOO end
         let view = View {
             top_bar: TopBarView::default(),
             bottom_panel_tab: BottomPanelTab::default(),
+            output: OutputView::default(),
+            panel_terminal: None,
+            panel_terminal_focused: false,
+            sidebar_view: SidebarView::Explorer,
+            scm: None,
             focus: Focus::Editor,
             config: &config,
             workspace_name: &tree.root_name(),
@@ -5388,6 +6605,11 @@ FOO end
             toast: None,
             top_bar: TopBarView::default(),
             bottom_panel_tab: BottomPanelTab::default(),
+            output: OutputView::default(),
+            panel_terminal: None,
+            panel_terminal_focused: false,
+            sidebar_view: SidebarView::Explorer,
+            scm: None,
             code_intel: None,
         }
     }
@@ -5547,6 +6769,11 @@ FOO end
         let view = View {
             top_bar: TopBarView::default(),
             bottom_panel_tab: BottomPanelTab::default(),
+            output: OutputView::default(),
+            panel_terminal: None,
+            panel_terminal_focused: false,
+            sidebar_view: SidebarView::Explorer,
+            scm: None,
             focus: Focus::Editor,
             config: &config,
             workspace_name: &workspace_name,
@@ -5664,6 +6891,11 @@ FOO end
         let view = View {
             top_bar: TopBarView::default(),
             bottom_panel_tab: BottomPanelTab::default(),
+            output: OutputView::default(),
+            panel_terminal: None,
+            panel_terminal_focused: false,
+            sidebar_view: SidebarView::Explorer,
+            scm: None,
             focus: Focus::Editor,
             config: &config,
             workspace_name: &workspace_name,
@@ -5742,6 +6974,11 @@ FOO end
         let mut view = View {
             top_bar: TopBarView::default(),
             bottom_panel_tab: BottomPanelTab::default(),
+            output: OutputView::default(),
+            panel_terminal: None,
+            panel_terminal_focused: false,
+            sidebar_view: SidebarView::Explorer,
+            scm: None,
             focus: Focus::Editor,
             config: &config,
             workspace_name: &workspace_name,
@@ -5982,23 +7219,22 @@ FOO end
         assert!(text.contains("Output"), "{text}");
         assert!(text.contains("Terminal"), "{text}");
 
-        // Reserved tabs render their placeholder content instead of problems.
+        // Output and Terminal tabs render real panels instead of problems.
         view.bottom_panel_tab = BottomPanelTab::Output;
         let (buffer, _) = draw_ui(&mut ui, &view, 140, 36);
         let output_text = buffer_text(&buffer);
         assert!(output_text.contains("No output yet"), "{output_text}");
         assert!(
-            output_text.contains("Reserved for future tool output"),
+            output_text.contains("Tool, LSP and review messages"),
             "{output_text}"
         );
         view.bottom_panel_tab = BottomPanelTab::Terminal;
         let (buffer, _) = draw_ui(&mut ui, &view, 140, 36);
         let terminal_text = buffer_text(&buffer);
         assert!(
-            terminal_text.contains("reserved for a future milestone"),
+            terminal_text.contains("No terminal running — press Enter to start"),
             "{terminal_text}"
         );
-        assert!(terminal_text.contains("right AI Dock"), "{terminal_text}");
     }
 
     #[test]
@@ -7030,6 +8266,381 @@ FOO end
                 .all(|line| UnicodeWidthStr::width(line.as_str()) <= 10)
         );
     }
+
+    fn status_row(buffer: &Buffer) -> String {
+        let y = buffer.area.height.saturating_sub(1);
+        (0..buffer.area.width)
+            .map(|x| buffer.cell((x, y)).map(|cell| cell.symbol()).unwrap_or(" "))
+            .collect()
+    }
+
+    fn contrast_ratio(a: Color, b: Color) -> f32 {
+        fn channel(value: u8) -> f32 {
+            let value = value as f32 / 255.0;
+            if value <= 0.04045 {
+                value / 12.92
+            } else {
+                ((value + 0.055) / 1.055).powf(2.4)
+            }
+        }
+        fn luminance(color: Color) -> f32 {
+            let Color::Rgb(r, g, b) = color else {
+                return 0.0;
+            };
+            0.2126 * channel(r) + 0.7152 * channel(g) + 0.0722 * channel(b)
+        }
+        let a = luminance(a);
+        let b = luminance(b);
+        let lighter = a.max(b);
+        let darker = a.min(b);
+        (lighter + 0.05) / (darker + 0.05)
+    }
+
+    #[test]
+    fn status_bar_reserves_right_slot_and_truncates_left_without_overlap() {
+        let temp = workspace_fixture();
+        let file = temp.path().join("src/main.rs");
+        fs::write(&file, "fn main() {\n}\n").unwrap();
+        let tree = FileTree::new(temp.path()).unwrap();
+        let config = Config::default();
+        let mut ui = Ui::new(Theme::tokyo_night(), &config);
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let manager = TerminalManager::new(tx);
+        let document = Document::open(&file).unwrap();
+        let tabs = [EditorTabView {
+            document: &document,
+            scroll_top: 0,
+            scroll_left: 0,
+        }];
+        let diagnostics = DiagnosticCounts {
+            errors: 2,
+            warnings: 1,
+            infos: 0,
+        };
+        let lsp = LspStatusView {
+            server: "rust-analyzer".to_owned(),
+            state: LspStatusState::Ready,
+        };
+        let mut view = base_m3_view(&config, &tree, &manager, "demo");
+        view.tabs = &tabs;
+        view.active_tab = Some(0);
+        view.code_intel = Some(CodeIntelView {
+            primary_diagnostics: &[],
+            secondary_diagnostics: &[],
+            diagnostic_counts: Some(diagnostics),
+            lsp_status: Some(lsp),
+            hover: None,
+            problems: None,
+            problems_focused: false,
+            completion: None,
+            signature: None,
+            rename: None,
+            code_actions: None,
+        });
+        for width in [140u16, 80, 60, 40] {
+            let (buffer, _) = draw_ui(&mut ui, &view, width, 30);
+            let row = status_row(&buffer);
+            assert_eq!(row.chars().count(), width as usize);
+            assert!(row.contains("AI: none"), "width {width}: {row}");
+            let chars: Vec<char> = row.chars().collect();
+            let start = row.find("AI: none").unwrap();
+            let start = row[..start].chars().count();
+            assert_eq!(chars[start - 1], ' ', "width {width}: right slot padding");
+            assert_eq!(
+                chars[start - 2],
+                ' ',
+                "width {width}: left must stop before right slot: {row}"
+            );
+            assert_eq!(
+                chars[chars.len() - 1],
+                ' ',
+                "width {width}: right edge padding"
+            );
+        }
+        // Wide screen retains every status segment.
+        let (buffer, _) = draw_ui(&mut ui, &view, 140, 30);
+        let wide = status_row(&buffer);
+        for expected in [
+            "main.rs",
+            "Ln 1, Col 1",
+            "✖ 2",
+            "⚠ 1",
+            "LSP: rust-analyzer",
+            "UTF-8",
+            "Rust",
+        ] {
+            assert!(wide.contains(expected), "missing {expected}: {wide}");
+        }
+        // Narrow screens truncate with an ellipsis instead of hard-cutting.
+        for width in [80u16, 60, 40] {
+            let (buffer, _) = draw_ui(&mut ui, &view, width, 30);
+            let row = status_row(&buffer);
+            assert!(row.contains('…'), "width {width}: {row}");
+            assert!(row.contains("main.rs"), "width {width}: {row}");
+        }
+    }
+
+    #[test]
+    fn focus_capsules_cover_panel_states_and_degrade_on_narrow_widths() {
+        let temp = workspace_fixture();
+        let tree = FileTree::new(temp.path()).unwrap();
+        let config = Config::default();
+        let mut ui = Ui::new(Theme::tokyo_night(), &config);
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let manager = TerminalManager::new(tx);
+        let mut output = base_m3_view(&config, &tree, &manager, "demo");
+        output.output = OutputView {
+            focused: true,
+            ..OutputView::default()
+        };
+        let (buffer, _) = draw_ui(&mut ui, &output, 140, 30);
+        assert!(status_row(&buffer).contains("OUTPUT FOCUS"));
+
+        let mut problems_view = base_m3_view(&config, &tree, &manager, "demo");
+        problems_view.code_intel = Some(CodeIntelView {
+            primary_diagnostics: &[],
+            secondary_diagnostics: &[],
+            diagnostic_counts: None,
+            lsp_status: None,
+            hover: None,
+            problems: None,
+            problems_focused: true,
+            completion: None,
+            signature: None,
+            rename: None,
+            code_actions: None,
+        });
+        let (buffer, _) = draw_ui(&mut ui, &problems_view, 140, 30);
+        assert!(status_row(&buffer).contains("PROBLEMS FOCUS"));
+
+        let mut terminal = base_m3_view(&config, &tree, &manager, "demo");
+        terminal.panel_terminal_focused = true;
+        let (buffer, _) = draw_ui(&mut ui, &terminal, 140, 30);
+        assert!(status_row(&buffer).contains("TERMINAL FOCUS"));
+
+        let scm = ScmPanelView {
+            repo_available: true,
+            status: None,
+            error: None,
+            selected: 0,
+            commit_message: "",
+            commit_focused: true,
+        };
+        let mut scm_view = base_m3_view(&config, &tree, &manager, "demo");
+        scm_view.scm = Some(scm);
+        let (buffer, _) = draw_ui(&mut ui, &scm_view, 140, 30);
+        assert!(status_row(&buffer).contains("SCM COMMIT FOCUS"));
+
+        // Both the full capsule and terminal slot fit at 40 columns.
+        let mut ai_focus = base_m3_view(&config, &tree, &manager, "demo");
+        ai_focus.focus = Focus::AiDock;
+        let (buffer, _) = draw_ui(&mut ui, &ai_focus, 40, 30);
+        let row = status_row(&buffer);
+        assert!(row.contains("AI FOCUS · Alt+←/→"), "{row}");
+        assert!(row.contains("AI: none"), "{row}");
+
+        // At 20 columns the capsule degrades to its compact label while the
+        // terminal slot stays visible.
+        let (buffer, _) = draw_ui(&mut ui, &ai_focus, 20, 30);
+        let row = status_row(&buffer);
+        assert!(!row.contains("AI FOCUS"), "{row}");
+        assert!(row.contains(" AI "), "{row}");
+        assert!(row.contains("AI: none"), "{row}");
+
+        // At 6 columns only the compact capsule remains, without panicking.
+        let (buffer, _) = draw_ui(&mut ui, &ai_focus, 6, 30);
+        let row = status_row(&buffer);
+        assert!(row.contains(" AI "), "{row}");
+    }
+
+    #[test]
+    fn terminal_progress_badges_cover_states_busy_and_degrade() {
+        let theme = Theme::tokyo_night();
+        let mut snapshot = TerminalSnapshot::empty(10, 2);
+        assert_eq!(
+            terminal_progress_badge(&snapshot, &theme, ProgressBadgeLevel::Full),
+            None
+        );
+        snapshot.shell = ShellIntegration {
+            command_running: true,
+            ..ShellIntegration::default()
+        };
+        let (busy, busy_color) =
+            terminal_progress_badge(&snapshot, &theme, ProgressBadgeLevel::Full).expect("busy");
+        assert_eq!(busy, BUSY_GLYPH);
+        assert_eq!(busy_color, theme.fg_accent);
+        let (busy_glyph, _) =
+            terminal_progress_badge(&snapshot, &theme, ProgressBadgeLevel::Glyph).expect("busy");
+        assert_eq!(busy_glyph, BUSY_GLYPH);
+
+        snapshot.progress = Some(TerminalProgress {
+            state: ProgressState::Normal,
+            percent: Some(42),
+        });
+        let (full, color) =
+            terminal_progress_badge(&snapshot, &theme, ProgressBadgeLevel::Full).expect("normal");
+        assert_eq!(full, "███░░░ 42%");
+        assert_eq!(color, theme.accent_green);
+        let (percent, _) = terminal_progress_badge(&snapshot, &theme, ProgressBadgeLevel::Percent)
+            .expect("percent");
+        assert_eq!(percent, "42%");
+        let (glyph, _) =
+            terminal_progress_badge(&snapshot, &theme, ProgressBadgeLevel::Glyph).expect("glyph");
+        assert_eq!(glyph, "█");
+        assert_eq!(UnicodeWidthStr::width(glyph.as_str()), 1);
+
+        snapshot.progress = Some(TerminalProgress {
+            state: ProgressState::Warning,
+            percent: Some(100),
+        });
+        let (warning, warning_color) =
+            terminal_progress_badge(&snapshot, &theme, ProgressBadgeLevel::Full).expect("warning");
+        assert!(warning.ends_with("100%"));
+        assert_eq!(warning_color, theme.accent_amber);
+
+        snapshot.progress = Some(TerminalProgress {
+            state: ProgressState::Error,
+            percent: Some(7),
+        });
+        let (_, error_color) =
+            terminal_progress_badge(&snapshot, &theme, ProgressBadgeLevel::Full).expect("error");
+        assert_eq!(error_color, theme.diag_error);
+
+        snapshot.progress = Some(TerminalProgress {
+            state: ProgressState::Indeterminate,
+            percent: None,
+        });
+        let (indeterminate, indeterminate_color) =
+            terminal_progress_badge(&snapshot, &theme, ProgressBadgeLevel::Full)
+                .expect("indeterminate");
+        assert_eq!(indeterminate, "›››");
+        assert_eq!(indeterminate_color, theme.accent_blue);
+        let (indeterminate_glyph, _) =
+            terminal_progress_badge(&snapshot, &theme, ProgressBadgeLevel::Glyph)
+                .expect("indeterminate glyph");
+        assert_eq!(indeterminate_glyph, "›");
+
+        // Dock tabs degrade the badge as the tab narrows.
+        snapshot.progress = Some(TerminalProgress {
+            state: ProgressState::Normal,
+            percent: Some(42),
+        });
+        let wide = dock_tab_progress(&snapshot, &theme, 20).expect("wide tab progress");
+        assert_eq!(wide.0, "███░░░ 42%");
+        let compact = dock_tab_progress(&snapshot, &theme, 10).expect("compact tab progress");
+        assert_eq!(compact.0, "42%");
+        let tiny = dock_tab_progress(&snapshot, &theme, 4).expect("tiny tab progress");
+        assert_eq!(tiny.0, "█");
+        assert!(dock_tab_progress(&snapshot, &theme, 0).is_none());
+
+        snapshot.progress = None;
+        snapshot.shell.command_running = true;
+        let busy_tiny = dock_tab_progress(&snapshot, &theme, 1).expect("busy tab progress");
+        assert_eq!(busy_tiny.0, BUSY_GLYPH);
+    }
+
+    #[test]
+    fn inverse_text_color_and_status_pill_stay_readable_on_light_and_dark_themes() {
+        for theme in [Theme::tokyo_night(), Theme::catppuccin_latte()] {
+            let accent = theme.fg_accent;
+            let pill_fg = inverse_text_color(&theme, accent);
+            assert_eq!(pill_fg, theme.contrast_text_color(accent));
+            assert_ne!(pill_fg, accent);
+            assert!(
+                contrast_ratio(pill_fg, accent) >= 3.0,
+                "pill contrast on {}",
+                theme.name
+            );
+
+            let cursor_fg = inverse_text_color(&theme, theme.fg_primary);
+            assert_eq!(cursor_fg, theme.contrast_text_color(theme.fg_primary));
+            assert_ne!(cursor_fg, theme.fg_primary);
+            assert!(contrast_ratio(cursor_fg, theme.fg_primary) >= 3.0);
+        }
+
+        let latte = Theme::catppuccin_latte();
+        assert_eq!(
+            inverse_text_color(&latte, latte.fg_accent),
+            latte.contrast_text_color(latte.fg_accent)
+        );
+        assert_ne!(inverse_text_color(&latte, latte.fg_accent), latte.bg_status);
+
+        let config = Config::default();
+        let temp = workspace_fixture();
+        let tree = FileTree::new(temp.path()).unwrap();
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let manager = TerminalManager::new(tx);
+        let mut ui = Ui::new(latte.clone(), &config);
+        let mut view = base_m3_view(&config, &tree, &manager, "demo");
+        view.focus = Focus::AiDock;
+        let (buffer, _) = draw_ui(&mut ui, &view, 140, 30);
+        let y = buffer.area.height.saturating_sub(1);
+        let pill_cells: Vec<_> = (0..buffer.area.width)
+            .filter_map(|x| buffer.cell((x, y)))
+            .filter(|cell| cell.bg == latte.fg_accent)
+            .collect();
+        assert!(!pill_cells.is_empty(), "AI focus pill rendered");
+        let expected_fg = latte.contrast_text_color(latte.fg_accent);
+        for cell in pill_cells {
+            assert_eq!(cell.fg, expected_fg);
+            assert_ne!(cell.fg, cell.bg);
+        }
+    }
+
+    #[test]
+    fn top_bar_search_uses_compact_icon_instead_of_truncated_placeholder() {
+        let temp = workspace_fixture();
+        let tree = FileTree::new(temp.path()).unwrap();
+        let config = Config::default();
+        let mut ui = Ui::new(Theme::tokyo_night(), &config);
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let manager = TerminalManager::new(tx);
+        let mut view = base_m3_view(&config, &tree, &manager, "demo");
+        view.top_bar = TopBarView {
+            sidebar_visible: true,
+            dock_visible: true,
+            ..TopBarView::default()
+        };
+        let (buffer, _) = draw_ui(&mut ui, &view, 140, 30);
+        let layout = ui.last_layout.unwrap();
+        let wide_row: String = (0..140)
+            .map(|x| buffer[(x, layout.top_bar.y)].symbol())
+            .collect();
+        assert!(wide_row.contains("Search files (Ctrl+P)"), "{wide_row}");
+        let wide_hit = ui
+            .hits
+            .regions()
+            .iter()
+            .find(|region| region.target == HitTarget::TopSearch)
+            .expect("wide search hit")
+            .rect;
+        assert!(wide_hit.width > 3);
+
+        let (buffer, _) = draw_ui(&mut ui, &view, 100, 30);
+        let layout = ui.last_layout.unwrap();
+        let narrow_row: String = (0..100)
+            .map(|x| buffer[(x, layout.top_bar.y)].symbol())
+            .collect();
+        assert!(!narrow_row.contains("Search f"), "{narrow_row}");
+        assert!(!narrow_row.contains('…'), "{narrow_row}");
+        let narrow_hit = ui
+            .hits
+            .regions()
+            .iter()
+            .find(|region| region.target == HitTarget::TopSearch)
+            .expect("compact search hit")
+            .rect;
+        assert_eq!(narrow_hit.width, 3);
+        assert!(
+            narrow_row
+                .chars()
+                .skip(narrow_hit.x as usize)
+                .take(narrow_hit.width as usize)
+                .collect::<String>()
+                .contains('⌕'),
+            "{narrow_row}"
+        );
+    }
 }
 
 #[cfg(test)]
@@ -7080,6 +8691,11 @@ mod extra_regression_tests {
         View {
             top_bar: TopBarView::default(),
             bottom_panel_tab: BottomPanelTab::default(),
+            output: OutputView::default(),
+            panel_terminal: None,
+            panel_terminal_focused: false,
+            sidebar_view: SidebarView::Explorer,
+            scm: None,
             focus: Focus::Editor,
             config,
             workspace_name: name,
@@ -7787,5 +9403,484 @@ mod extra_regression_tests {
                 );
             }
         }
+    }
+
+    fn buffer_text(buffer: &Buffer) -> String {
+        let mut out = String::new();
+        for y in 0..buffer.area.height {
+            for x in 0..buffer.area.width {
+                out.push_str(buffer.cell((x, y)).map(|cell| cell.symbol()).unwrap_or(" "));
+            }
+            out.push('\n');
+        }
+        out
+    }
+
+    #[test]
+    fn source_control_sidebar_renders_groups_actions_and_hit_regions() {
+        let config = Config::default();
+        let (_temp, tree) = fixture();
+        let manager = manager();
+        let mut ui = Ui::new(Theme::tokyo_night(), &config);
+        ui.layout_state.set_sidebar_view(SidebarView::SourceControl);
+        let status = ScmStatus {
+            branch: Some("main".to_owned()),
+            upstream: Some("origin/main".to_owned()),
+            ahead: 1,
+            behind: 2,
+            staged: vec![kurode_review::ScmFileChange {
+                path: PathBuf::from("src/staged.rs"),
+                status: ScmChangeKind::Added,
+            }],
+            unstaged: vec![kurode_review::ScmFileChange {
+                path: PathBuf::from("src/main.rs"),
+                status: ScmChangeKind::Modified,
+            }],
+            untracked: vec![kurode_review::ScmFileChange {
+                path: PathBuf::from("notes.txt"),
+                status: ScmChangeKind::Untracked,
+            }],
+            conflicted: Vec::new(),
+        };
+        let mut view = base_view(&config, &tree, &manager, "demo");
+        view.focus = Focus::Explorer;
+        view.sidebar_view = SidebarView::SourceControl;
+        view.scm = Some(ScmPanelView {
+            repo_available: true,
+            status: Some(&status),
+            error: None,
+            selected: 1,
+            commit_message: "initial commit",
+            commit_focused: false,
+        });
+        let (buffer, _) = draw_ui(&mut ui, &view, 140, 40);
+        let text = buffer_text(&buffer);
+        assert!(text.contains("SOURCE CONTROL"), "{text}");
+        assert!(text.contains("main"), "{text}");
+        assert!(text.contains("origin/main"), "{text}");
+        assert!(text.contains("↑1"), "{text}");
+        assert!(text.contains("STAGED CHANGES (1)"), "{text}");
+        assert!(text.contains("CHANGES (1)"), "{text}");
+        assert!(text.contains("UNTRACKED (1)"), "{text}");
+        assert!(text.contains("staged.rs"), "{text}");
+        assert!(text.contains("initial commit"), "{text}");
+        let targets: Vec<HitTarget> = ui.hits.regions().iter().map(|r| r.target).collect();
+        assert!(targets.contains(&HitTarget::ActivityExplorer));
+        assert!(targets.contains(&HitTarget::ActivitySourceControl));
+        assert!(targets.contains(&HitTarget::ScmRefresh));
+        assert!(targets.contains(&HitTarget::ScmCommitInput));
+        assert!(targets.contains(&HitTarget::ScmCommitButton));
+        assert_eq!(
+            targets
+                .iter()
+                .filter(|target| matches!(target, HitTarget::ScmFile { .. }))
+                .count(),
+            3
+        );
+        assert!(targets.contains(&HitTarget::ScmStageAction { index: 0 }));
+        let activity = ui
+            .hits
+            .regions()
+            .iter()
+            .find(|region| region.target == HitTarget::ActivitySourceControl)
+            .expect("SCM activity hit")
+            .rect;
+        assert_eq!(
+            ui.hits.hit(activity.x + 1, activity.y),
+            Some(&HitTarget::ActivitySourceControl)
+        );
+
+        // Clicking the commit input exposes a focused state with the entry.
+        view.scm = Some(ScmPanelView {
+            repo_available: true,
+            status: Some(&status),
+            error: None,
+            selected: 0,
+            commit_message: "",
+            commit_focused: true,
+        });
+        let (buffer, _) = draw_ui(&mut ui, &view, 140, 40);
+        let text = buffer_text(&buffer);
+        assert!(text.contains("Message (click or m)"), "{text}");
+
+        // Missing repository and error states render clear guidance.
+        view.scm = Some(ScmPanelView {
+            repo_available: false,
+            status: None,
+            error: None,
+            selected: 0,
+            commit_message: "",
+            commit_focused: false,
+        });
+        let (buffer, _) = draw_ui(&mut ui, &view, 140, 40);
+        let text = buffer_text(&buffer);
+        assert!(text.contains("No Git repository"), "{text}");
+        view.scm = Some(ScmPanelView {
+            repo_available: true,
+            status: None,
+            error: Some("status failed"),
+            selected: 0,
+            commit_message: "",
+            commit_focused: false,
+        });
+        let (buffer, _) = draw_ui(&mut ui, &view, 140, 40);
+        let text = buffer_text(&buffer);
+        assert!(text.contains("Source control error"), "{text}");
+        assert!(text.contains("status failed"), "{text}");
+    }
+    fn workspace_fixture() -> tempfile::TempDir {
+        fixture().0
+    }
+
+    fn review_tab_document(path: PathBuf) -> Document {
+        let mut document = Document::open(path).unwrap();
+        document.replace_normalized_clean(
+            "fn main() {
+    new();
+}
+",
+            kurode_core::LineEnding::Lf,
+        );
+        document
+    }
+
+    fn sample_hunk() -> Hunk {
+        Hunk {
+            old_start: 1,
+            old_len: 1,
+            new_start: 1,
+            new_len: 1,
+            old_lines: vec!["    old();".to_owned()],
+            new_lines: vec!["    new();".to_owned()],
+        }
+    }
+
+    fn sample_file_review(path: PathBuf, hunks: Vec<Hunk>) -> kurode_review::FileReview {
+        kurode_review::FileReview {
+            path,
+            disk_text: "fn main() {
+    new();
+}
+"
+            .to_owned(),
+            line_ending: kurode_core::LineEnding::Lf,
+            hunks,
+        }
+    }
+
+    #[test]
+    fn scm_commit_input_shows_tail_and_disabled_commit_has_no_hit() {
+        let config = Config::default();
+        let (_temp, tree) = fixture();
+        let manager = manager();
+        let mut ui = Ui::new(Theme::tokyo_night(), &config);
+        ui.layout_state.set_sidebar_view(SidebarView::SourceControl);
+        let status = ScmStatus {
+            branch: Some("main".to_owned()),
+            upstream: None,
+            ahead: 0,
+            behind: 0,
+            staged: Vec::new(),
+            unstaged: vec![kurode_review::ScmFileChange {
+                path: PathBuf::from("src/main.rs"),
+                status: ScmChangeKind::Modified,
+            }],
+            untracked: Vec::new(),
+            conflicted: Vec::new(),
+        };
+        let mut view = base_view(&config, &tree, &manager, "demo");
+        view.focus = Focus::Explorer;
+        view.sidebar_view = SidebarView::SourceControl;
+        let message = format!("STARTHEAD-{}-TAIL-END", "a".repeat(200));
+        view.scm = Some(ScmPanelView {
+            repo_available: true,
+            status: Some(&status),
+            error: None,
+            selected: 0,
+            commit_message: &message,
+            commit_focused: true,
+        });
+        let (buffer, _) = draw_ui(&mut ui, &view, 140, 40);
+        let text = buffer_text(&buffer);
+        assert!(
+            text.contains("TAIL-END"),
+            "tail of long commit message visible: {text}"
+        );
+        assert!(
+            !text.contains("STARTHEAD"),
+            "leading part of long commit message should scroll off: {text}"
+        );
+        assert!(text.contains('…'), "overflow ellipsis shown: {text}");
+        assert!(
+            !ui.hits
+                .regions()
+                .iter()
+                .any(|region| region.target == HitTarget::ScmCommitButton),
+            "disabled commit button must not register a hit target"
+        );
+        assert!(
+            text.contains("Commit"),
+            "disabled commit button still drawn"
+        );
+
+        let staged_status = ScmStatus {
+            branch: Some("main".to_owned()),
+            upstream: None,
+            ahead: 0,
+            behind: 0,
+            staged: vec![kurode_review::ScmFileChange {
+                path: PathBuf::from("src/staged.rs"),
+                status: ScmChangeKind::Added,
+            }],
+            unstaged: Vec::new(),
+            untracked: Vec::new(),
+            conflicted: Vec::new(),
+        };
+        view.scm = Some(ScmPanelView {
+            repo_available: true,
+            status: Some(&staged_status),
+            error: None,
+            selected: 0,
+            commit_message: "ready",
+            commit_focused: false,
+        });
+        let (_buffer, _) = draw_ui(&mut ui, &view, 140, 40);
+        assert!(
+            ui.hits
+                .regions()
+                .iter()
+                .any(|region| region.target == HitTarget::ScmCommitButton),
+            "enabled commit button registers a hit target"
+        );
+    }
+
+    #[test]
+    fn activity_bar_full_column_falls_back_to_explorer_and_overlays_icons() {
+        let config = Config::default();
+        let (_temp, tree) = fixture();
+        let manager = manager();
+        for activity_height in 3u16..=40 {
+            let total_height = activity_height + 2;
+            let mut ui = Ui::new(Theme::tokyo_night(), &config);
+            let view = base_view(&config, &tree, &manager, "demo");
+            let _ = draw_ui(&mut ui, &view, 80, total_height);
+            let layout = Layout::compute(Rect::new(0, 0, 80, total_height), &ui.layout_state);
+            let activity = layout.activity;
+            assert_eq!(activity.height, activity_height);
+            let scm_y = activity.y + 2;
+            let theme_y = activity.bottom() - 1;
+            for y in activity.y..activity.bottom() {
+                let expected = if y == scm_y {
+                    HitTarget::ActivitySourceControl
+                } else if activity_height >= 4 && y == theme_y {
+                    HitTarget::ActivityTheme
+                } else {
+                    HitTarget::ActivityExplorer
+                };
+                assert_eq!(
+                    ui.hits.hit(activity.x + 1, y),
+                    Some(&expected),
+                    "height {activity_height}: row {y} should hit {expected:?}"
+                );
+            }
+            let target_rect = |target: HitTarget| -> Rect {
+                ui.hits
+                    .regions()
+                    .iter()
+                    .find(|region| region.target == target)
+                    .unwrap_or_else(|| panic!("height {activity_height}: missing {target:?}"))
+                    .rect
+            };
+            for target in [
+                HitTarget::ActivityExplorer,
+                HitTarget::ActivitySourceControl,
+                HitTarget::ActivityTheme,
+            ] {
+                if target == HitTarget::ActivityTheme && activity_height < 4 {
+                    continue;
+                }
+                let rect = target_rect(target);
+                assert!(
+                    rect.x >= activity.x
+                        && rect.right() <= activity.right()
+                        && rect.y >= activity.y
+                        && rect.bottom() <= activity.bottom(),
+                    "height {activity_height}: {target:?} rect {rect:?} out of bounds {activity:?}"
+                );
+            }
+            let explorer = target_rect(HitTarget::ActivityExplorer);
+            assert_eq!(explorer, activity, "Explorer fallback covers whole bar");
+            if activity_height >= 4 {
+                let scm_rect = target_rect(HitTarget::ActivitySourceControl);
+                let theme_rect = target_rect(HitTarget::ActivityTheme);
+                let overlaps = scm_rect.x < theme_rect.right()
+                    && theme_rect.x < scm_rect.right()
+                    && scm_rect.y < theme_rect.bottom()
+                    && theme_rect.y < scm_rect.bottom();
+                assert!(
+                    !overlaps,
+                    "height {activity_height}: SCM/theme rows overlap"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn status_bar_shows_git_diff_labels_instead_of_review_summary() {
+        let temp = workspace_fixture();
+        let tree = FileTree::new(temp.path()).unwrap();
+        let config = Config::default();
+        let mut ui = Ui::new(Theme::tokyo_night(), &config);
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let manager = TerminalManager::new(tx);
+        let path = temp.path().join("src/main.rs");
+        let document = review_tab_document(path.clone());
+        let tabs = [EditorTabView {
+            document: &document,
+            scroll_top: 0,
+            scroll_left: 0,
+        }];
+        let hunks = vec![sample_hunk()];
+        let git_status = GitStatus::new(BTreeMap::new());
+        let pending = Vec::new();
+        let file_review = sample_file_review(path, hunks.clone());
+        for (kind, expected, unexpected) in [
+            (
+                DiffPaneKind::Git {
+                    old_label: "HEAD",
+                    new_label: "Index",
+                },
+                "Git Diff: HEAD → Index",
+                "Review:",
+            ),
+            (
+                DiffPaneKind::Review,
+                "Review: Interactive · 1 hunk",
+                "Git Diff:",
+            ),
+        ] {
+            let review = ReviewView {
+                mode: ReviewMode::Interactive,
+                hunks: &hunks,
+                selected_hunk: 0,
+                git_status: &git_status,
+                pending_files: &pending,
+                conflict: None,
+                diff: Some(DiffPaneView {
+                    file_name: "main.rs",
+                    relative_path: "src/main.rs",
+                    file_review: &file_review,
+                    selected_hunk: 0,
+                    layout: DiffLayout::Unified,
+                    scroll: 0,
+                    kind,
+                }),
+            };
+            let mut view = base_view(&config, &tree, &manager, "demo");
+            view.tabs = &tabs;
+            view.active_tab = Some(0);
+            view.review = Some(review);
+            let (buffer, _) = draw_ui(&mut ui, &view, 140, 30);
+            let text = buffer_text(&buffer);
+            let status = text.lines().last().unwrap();
+            assert!(status.contains(expected), "{kind:?}: {status}");
+            assert!(!status.contains(unexpected), "{kind:?}: {status}");
+            if matches!(kind, DiffPaneKind::Git { .. }) {
+                assert!(
+                    status.contains("Diff: src/main.rs"),
+                    "git diff status starts with diff context: {status}"
+                );
+                assert!(
+                    !status.contains("Ln "),
+                    "git diff status hides cursor position: {status}"
+                );
+            } else {
+                assert!(
+                    !status.contains("Diff: src/main.rs"),
+                    "review diff keeps tab context: {status}"
+                );
+                assert!(
+                    status.contains("main.rs"),
+                    "review diff keeps file name: {status}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn scm_sidebar_selection_scrolls_and_keeps_canonical_group_order() {
+        let config = Config::default();
+        let (_temp, tree) = fixture();
+        let manager = manager();
+        let mut ui = Ui::new(Theme::tokyo_night(), &config);
+        ui.layout_state.set_sidebar_view(SidebarView::SourceControl);
+        let change = |name: &str, status: ScmChangeKind| kurode_review::ScmFileChange {
+            path: PathBuf::from(name),
+            status,
+        };
+        let status = ScmStatus {
+            branch: Some("main".to_owned()),
+            upstream: None,
+            ahead: 0,
+            behind: 0,
+            conflicted: vec![change("conflict_item.rs", ScmChangeKind::Conflicted)],
+            staged: vec![change("staged_item.rs", ScmChangeKind::Added)],
+            unstaged: (0..10)
+                .map(|index| change(&format!("changed_{index}.rs"), ScmChangeKind::Modified))
+                .collect(),
+            untracked: vec![
+                change("sel_target.txt", ScmChangeKind::Untracked),
+                change("untracked_other.txt", ScmChangeKind::Untracked),
+                change("untracked_last.txt", ScmChangeKind::Untracked),
+            ],
+        };
+        let mut view = base_view(&config, &tree, &manager, "demo");
+        view.focus = Focus::Explorer;
+        view.sidebar_view = SidebarView::SourceControl;
+        view.scm = Some(ScmPanelView {
+            repo_available: true,
+            status: Some(&status),
+            error: None,
+            selected: 12,
+            commit_message: "",
+            commit_focused: false,
+        });
+        let (buffer, _) = draw_ui(&mut ui, &view, 120, 16);
+        let layout = Layout::compute(Rect::new(0, 0, 120, 16), &ui.layout_state);
+        let sidebar = layout.sidebar.expect("sidebar");
+        let text = buffer_text(&buffer);
+        assert!(
+            !text.contains("conflict_item.rs"),
+            "viewport should scroll past the first group: {text}"
+        );
+        assert!(
+            text.contains("sel_target.txt"),
+            "selected untracked item scrolled into view: {text}"
+        );
+        let selected_y = (sidebar.y..sidebar.bottom())
+            .find(|&y| {
+                let row: String = (sidebar.x..sidebar.right())
+                    .map(|x| buffer.cell((x, y)).map(|cell| cell.symbol()).unwrap_or(" "))
+                    .collect();
+                row.contains("sel_target.txt")
+            })
+            .expect("selected row visible in sidebar");
+        let theme = Theme::tokyo_night();
+        assert_eq!(buffer.cell((sidebar.x, selected_y)).unwrap().symbol(), "▎");
+        assert_eq!(
+            buffer.cell((sidebar.x, selected_y)).unwrap().bg,
+            theme.bg_selection
+        );
+        assert_eq!(
+            ui.hits.hit(sidebar.x + 1, selected_y),
+            Some(&HitTarget::ScmFile { index: 12 })
+        );
+        assert!(
+            ui.hits
+                .regions()
+                .iter()
+                .any(|region| region.target == HitTarget::ScmStageAction { index: 12 }),
+            "selected item exposes its stage action"
+        );
     }
 }

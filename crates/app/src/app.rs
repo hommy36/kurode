@@ -1,6 +1,6 @@
 //! Application state, focus routing, input handling and terminal coordination.
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -15,20 +15,24 @@ use kurode_config::{
     BaselineStrategy, Config, ContextInjectionMode, LanguagesConfig, ReviewMode, ThemeSpec,
 };
 use kurode_core::{
-    Action, Direction, Document, FileTree, FindMatch, Focus, Position, TextBuffer, ToastLevel,
-    WorkspaceError,
+    Action, Direction, Document, FileTree, FindMatch, Focus, Language, LineEnding, Position,
+    TextBuffer, ToastLevel, WorkspaceError,
 };
 use kurode_lsp::{
-    CodeActionItem, CompletionItem, DiagnosticSeverity as LspSeverity, LspDiagnostic, LspEvent,
-    LspHover, LspLocation, LspManager, LspPosition, LspRange, LspServerState, LspTextEdit,
-    SignatureInformation, WorkspaceEdit, char_col_to_utf16_col, strip_snippet_placeholders,
-    utf16_col_to_char_col,
+    CodeActionItem, CompletionItem, DiagnosticSeverity as LspSeverity, DocumentSymbol,
+    FormattingOptions, LspDiagnostic, LspEvent, LspHover, LspLocation, LspManager, LspPosition,
+    LspRange, LspServerState, LspTextEdit, NavigationKind, SignatureInformation, SymbolKind,
+    TextDocumentEdit, WorkspaceEdit, WorkspaceSymbol, char_col_to_utf16_col,
+    strip_snippet_placeholders, utf16_col_to_char_col,
 };
 use kurode_plugin::{
     PluginContext, PluginDiagnostic, PluginEffect, PluginEvent, PluginLoadOutcome, PluginManager,
     PluginNotifyLevel, PluginPty, PluginRunOutcome, PluginSelection,
 };
-use kurode_review::{FileReview, Hunk, ReviewEngine, ReviewEvent, WorkspaceWatcher};
+use kurode_review::{
+    FileReview, Hunk, ReviewEngine, ReviewEvent, ScmGroup, ScmRepository, ScmStatus,
+    WorkspaceWatcher,
+};
 use kurode_search::{FileIndex, FileSearchResult, SearchEvent, SearchHandle, SearchOptions};
 use kurode_syntax::{LineHighlights, SyncOutcome, SyntaxLanguage, SyntaxParseResult, SyntaxState};
 use kurode_term::{
@@ -39,12 +43,13 @@ use kurode_ui::layout::{Layout, SeparatorKind, SplitAxis};
 use kurode_ui::{
     BUILTIN_THEMES, BottomPanelTab, CodeActionItemView, CodeActionView, CodeIntelView,
     CompletionItemView, CompletionView, ConflictView, DiagnosticCounts,
-    DiagnosticSeverity as UiDiagnosticSeverity, DiagnosticView, DiffLayout, DiffPaneView,
-    EditorTabView, FindBarView, GlobalSearchView, HitTarget, HoverView, LspStatusState,
-    LspStatusView, OverlayItem, OverlayModel, PaletteItemView, PaletteView, ProblemView,
-    ProblemsView, RenamePromptView, ReviewView, SearchFileView, SearchHitView, SecondaryEditorView,
-    SignatureParameterView, SignatureView, Theme, ToastView, TopBarView, TopMenu, TopMenuItemView,
-    TopMenuView, Ui, View, diff_view_row_layout,
+    DiagnosticSeverity as UiDiagnosticSeverity, DiagnosticView, DiffLayout, DiffPaneKind,
+    DiffPaneView, EditorTabView, FindBarView, GlobalSearchView, HitTarget, HoverView,
+    LspStatusState, LspStatusView, OutputLevel as UiOutputLevel, OutputLineView, OutputView,
+    OverlayItem, OverlayModel, PaletteItemView, PaletteView, ProblemView, ProblemsView,
+    RenamePromptView, ReviewView, ScmPanelView, SearchFileView, SearchHitView, SecondaryEditorView,
+    SidebarView, SignatureParameterView, SignatureView, Theme, ToastView, TopBarView, TopMenu,
+    TopMenuItemView, TopMenuView, Ui, View, diff_view_row_layout,
 };
 use ratatui::Terminal;
 use ratatui::backend::Backend;
@@ -58,6 +63,21 @@ use crate::input::{
 
 const PTY_RESIZE_DEBOUNCE: Duration = Duration::from_millis(30);
 const MAX_NAVIGATION_HISTORY: usize = 100;
+const MAX_OUTPUT_ENTRIES: usize = 2000;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LogLevel {
+    Info,
+    Warn,
+    Error,
+}
+
+#[derive(Debug, Clone)]
+struct OutputEntry {
+    level: LogLevel,
+    source: &'static str,
+    message: String,
+}
 
 /// One open editor tab.
 #[derive(Debug)]
@@ -96,7 +116,12 @@ impl Tab {
     }
 
     fn invalidate_syntax(&mut self) {
-        self.syntax.invalidate();
+        let language = SyntaxLanguage::from_document(&self.document);
+        if self.syntax.language() != language {
+            self.syntax = SyntaxState::new(language);
+        } else {
+            self.syntax.invalidate();
+        }
         self.syntax_cache = None;
     }
 }
@@ -105,12 +130,16 @@ impl Tab {
 enum PaletteMode {
     Commands,
     Files,
+    DocumentSymbols,
+    WorkspaceSymbols,
+    References,
 }
 
 #[derive(Debug, Clone)]
 enum PaletteAction {
     Command(Action),
     OpenFile { path: PathBuf, line: Option<usize> },
+    OpenLocation(LspLocation),
     PluginCommand(String),
     About,
 }
@@ -129,6 +158,16 @@ struct TopMenuState {
     items: Vec<TopMenuEntry>,
 }
 
+/// Background source-control status results sent back to the UI thread.
+#[derive(Debug)]
+pub enum ScmEvent {
+    StatusReady {
+        generation: u64,
+        repo_root: Option<PathBuf>,
+        result: Result<ScmStatus, String>,
+    },
+}
+
 /// Channels connecting the application to background engines.
 pub struct AppChannels {
     pub events: UnboundedSender<TerminalEvent>,
@@ -136,6 +175,7 @@ pub struct AppChannels {
     pub search: UnboundedSender<SearchEvent>,
     pub syntax: UnboundedSender<SyntaxParseResult>,
     pub lsp: UnboundedSender<LspEvent>,
+    pub scm: UnboundedSender<ScmEvent>,
 }
 
 #[derive(Debug, Clone)]
@@ -145,6 +185,16 @@ struct PaletteItemState {
     icon: String,
     match_indices: Vec<usize>,
     action: PaletteAction,
+}
+
+/// Pre-rendered LSP target shown through the shared palette overlay.
+#[derive(Debug, Clone)]
+struct LocationCandidate {
+    label: String,
+    hint: String,
+    icon: String,
+    search_text: String,
+    location: LspLocation,
 }
 
 #[derive(Debug)]
@@ -256,11 +306,21 @@ struct PendingConflict {
 }
 
 #[derive(Debug, Clone)]
+struct GitDiffData {
+    open_path: PathBuf,
+    group: ScmGroup,
+    old_label: &'static str,
+    new_label: &'static str,
+    review: FileReview,
+}
+
+#[derive(Debug, Clone)]
 struct DiffViewState {
     path: PathBuf,
     relative: String,
     layout: DiffLayout,
     scroll: usize,
+    git: Option<GitDiffData>,
 }
 
 #[derive(Debug, Clone)]
@@ -316,6 +376,32 @@ enum PendingLspRequest {
     },
     CodeAction {
         path_key: PathBuf,
+    },
+    Declaration {
+        path_key: PathBuf,
+    },
+    Implementation {
+        path_key: PathBuf,
+    },
+    TypeDefinition {
+        path_key: PathBuf,
+    },
+    Formatting {
+        path_key: PathBuf,
+        revision: u64,
+    },
+    RangeFormatting {
+        path_key: PathBuf,
+        revision: u64,
+    },
+    DocumentSymbol {
+        path_key: PathBuf,
+    },
+    Reference {
+        path_key: PathBuf,
+    },
+    WorkspaceSymbols {
+        generation: u64,
     },
 }
 
@@ -399,6 +485,15 @@ pub struct App {
     editor_click: Option<EditorClickState>,
     find: Option<FindState>,
     palette: Option<PaletteState>,
+    document_symbols: Vec<LocationCandidate>,
+    workspace_symbols_candidates: Vec<LocationCandidate>,
+    workspace_symbols_seen: HashSet<(PathBuf, u32, u32, String)>,
+    workspace_symbols_generation: u64,
+    workspace_symbols_completed: bool,
+    workspace_symbols_unavailable: bool,
+    workspace_symbols_errors: usize,
+    workspace_symbols_error_notified: bool,
+    references: Vec<LocationCandidate>,
     top_menu: Option<TopMenuState>,
     global_search: Option<GlobalSearchState>,
     file_index: Option<Arc<FileIndex>>,
@@ -423,6 +518,22 @@ pub struct App {
     pending_ctrl_k: Option<Instant>,
     problems_focused: bool,
     problems_selected: usize,
+    output_log: VecDeque<OutputEntry>,
+    output_scroll: usize,
+    output_focused: bool,
+    panel_terminal: Option<SessionId>,
+    panel_terminal_focused: bool,
+    panel_terminal_spawn_failed: bool,
+    scm: Option<ScmRepository>,
+    scm_status: Option<ScmStatus>,
+    scm_error: Option<String>,
+    scm_selected: usize,
+    scm_commit_message: String,
+    scm_commit_focused: bool,
+    scm_tx: UnboundedSender<ScmEvent>,
+    scm_generation: u64,
+    scm_inflight: Option<u64>,
+    scm_refresh_again: bool,
     plugins: PluginManager,
     plugin_keybindings: BTreeMap<String, String>,
     terminal_mouse: Option<TerminalMouseCapture>,
@@ -480,6 +591,7 @@ impl App {
             search: search_tx,
             syntax: syntax_tx,
             lsp: lsp_tx,
+            scm: scm_tx,
         } = channels;
         let terminals = TerminalManager::new(events_tx);
         let review = ReviewEngine::new(&workspace_root, &config.review);
@@ -540,6 +652,15 @@ impl App {
             editor_click: None,
             find: None,
             palette: None,
+            document_symbols: Vec::new(),
+            workspace_symbols_candidates: Vec::new(),
+            workspace_symbols_seen: HashSet::new(),
+            workspace_symbols_generation: 0,
+            workspace_symbols_completed: false,
+            workspace_symbols_unavailable: false,
+            workspace_symbols_errors: 0,
+            workspace_symbols_error_notified: false,
+            references: Vec::new(),
             top_menu: None,
             global_search: None,
             file_index: None,
@@ -564,6 +685,22 @@ impl App {
             pending_ctrl_k: None,
             problems_focused: false,
             problems_selected: 0,
+            output_log: VecDeque::new(),
+            output_scroll: 0,
+            output_focused: false,
+            panel_terminal: None,
+            panel_terminal_focused: false,
+            panel_terminal_spawn_failed: false,
+            scm: None,
+            scm_status: None,
+            scm_error: None,
+            scm_selected: 0,
+            scm_commit_message: String::new(),
+            scm_commit_focused: false,
+            scm_tx,
+            scm_generation: 0,
+            scm_inflight: None,
+            scm_refresh_again: false,
             plugins,
             plugin_keybindings: BTreeMap::new(),
             terminal_mouse: None,
@@ -587,6 +724,10 @@ impl App {
         };
         app.rebuild_plugin_keybindings();
         app.schedule_git_refresh();
+        app.schedule_scm_refresh();
+        for warning in &startup_warnings {
+            app.push_output(LogLevel::Warn, "Startup", warning.clone());
+        }
         if !startup_warnings.is_empty() {
             app.set_toast(
                 ToastLevel::Warn,
@@ -709,8 +850,65 @@ impl App {
             | PendingLspRequest::SignatureHelp { path_key, .. }
             | PendingLspRequest::PrepareRename { path_key }
             | PendingLspRequest::Rename { path_key, .. }
-            | PendingLspRequest::CodeAction { path_key } => path_key.as_path() == key,
+            | PendingLspRequest::CodeAction { path_key }
+            | PendingLspRequest::Declaration { path_key }
+            | PendingLspRequest::Implementation { path_key }
+            | PendingLspRequest::TypeDefinition { path_key }
+            | PendingLspRequest::Formatting { path_key, .. }
+            | PendingLspRequest::RangeFormatting { path_key, .. }
+            | PendingLspRequest::DocumentSymbol { path_key }
+            | PendingLspRequest::Reference { path_key } => path_key.as_path() == key,
+            PendingLspRequest::WorkspaceSymbols { .. } => false,
         });
+    }
+
+    fn reset_workspace_symbols(&mut self) {
+        self.cancel_pending_lsp(|request| {
+            matches!(request, PendingLspRequest::WorkspaceSymbols { .. })
+        });
+        self.workspace_symbols_generation = self.workspace_symbols_generation.wrapping_add(1);
+        self.workspace_symbols_completed = false;
+        self.workspace_symbols_unavailable = false;
+        self.workspace_symbols_errors = 0;
+        self.workspace_symbols_error_notified = false;
+        self.workspace_symbols_candidates.clear();
+        self.workspace_symbols_seen.clear();
+    }
+
+    fn cancel_palette_requests(&mut self) {
+        self.reset_workspace_symbols();
+        self.cancel_pending_lsp(|request| {
+            matches!(
+                request,
+                PendingLspRequest::DocumentSymbol { .. } | PendingLspRequest::Reference { .. }
+            )
+        });
+    }
+
+    fn cancel_palette_mode_requests(&mut self, mode: PaletteMode) {
+        match mode {
+            PaletteMode::WorkspaceSymbols => self.reset_workspace_symbols(),
+            PaletteMode::DocumentSymbols => self.cancel_pending_lsp(|request| {
+                matches!(request, PendingLspRequest::DocumentSymbol { .. })
+            }),
+            PaletteMode::References => self.cancel_pending_lsp(|request| {
+                matches!(request, PendingLspRequest::Reference { .. })
+            }),
+            PaletteMode::Commands | PaletteMode::Files => {}
+        }
+    }
+
+    fn close_palette(&mut self) {
+        if let Some(palette) = self.palette.take() {
+            self.cancel_palette_mode_requests(palette.mode);
+        }
+    }
+
+    fn has_modal_overlay(&self) -> bool {
+        self.palette.is_some()
+            || self.overlay.is_some()
+            || self.top_menu.is_some()
+            || self.global_search.is_some()
     }
 
     fn close_hover(&mut self) {
@@ -1581,6 +1779,35 @@ impl App {
         }
     }
 
+    fn reopen_lsp_document_language(&mut self, path: &Path) {
+        if !self.lsp.supports_path(path) {
+            return;
+        }
+        let Some((text, language_id)) = self
+            .tabs
+            .iter()
+            .chain(self.secondary_tabs.iter())
+            .find(|tab| {
+                tab.document
+                    .path()
+                    .is_some_and(|tab_path| paths_match(tab_path, path))
+            })
+            .map(|tab| {
+                (
+                    tab.document.text(),
+                    header_language_override_id(path, tab.document.language()),
+                )
+            })
+        else {
+            return;
+        };
+        self.pending_lsp_sync
+            .remove(&kurode_review::normalize_path_key(path));
+        self.lsp.document_closed(path);
+        self.lsp
+            .document_opened_with_language_id(path, &text, language_id);
+    }
+
     fn sync_active_document_to_lsp(&mut self) {
         const LSP_CHANGE_DEBOUNCE: Duration = Duration::from_millis(180);
         let Some(path) = self
@@ -1829,10 +2056,22 @@ impl App {
             self.lsp.complete_request(request_id);
         }
         match event {
-            LspEvent::ServerState { state, .. } => {
-                if state == LspServerState::Offline {
-                    self.cancel_pending_lsp(|_| true);
-                }
+            LspEvent::ServerState {
+                server,
+                state,
+                message,
+                ..
+            } => {
+                let (level, label) = match state {
+                    LspServerState::Starting => (LogLevel::Info, "starting"),
+                    LspServerState::Ready => (LogLevel::Info, "ready"),
+                    LspServerState::Offline => (LogLevel::Error, "offline"),
+                };
+                let detail = message
+                    .as_deref()
+                    .map(|message| format!(": {message}"))
+                    .unwrap_or_default();
+                self.push_output(level, "LSP", format!("{server} {label}{detail}"));
             }
             LspEvent::Diagnostics { path, diagnostics } => {
                 let key = kurode_review::normalize_path_key(&path);
@@ -1872,6 +2111,11 @@ impl App {
                     );
                 }
             }
+            LspEvent::NavigationResult {
+                request_id,
+                kind,
+                locations,
+            } => self.handle_navigation_result(request_id, kind, locations),
             LspEvent::HoverResult { request_id, hover } => {
                 let Some(PendingLspRequest::Hover {
                     path_key,
@@ -2069,39 +2313,139 @@ impl App {
             LspEvent::RequestError {
                 request_id,
                 message,
-            } => match self.pending_lsp.remove(&request_id) {
-                None => {}
-                Some(PendingLspRequest::PrepareRename { path_key }) => {
-                    if let Some(rename) = self.rename_prompt.as_mut()
-                        && rename.path_key == path_key
-                    {
-                        rename.prepare_request = None;
+            } => {
+                self.push_output(
+                    LogLevel::Error,
+                    "LSP",
+                    format!("request failed ({request_id}): {message}"),
+                );
+                match self.pending_lsp.remove(&request_id) {
+                    None => {}
+                    Some(PendingLspRequest::PrepareRename { path_key }) => {
+                        if let Some(rename) = self.rename_prompt.as_mut()
+                            && rename.path_key == path_key
+                        {
+                            rename.prepare_request = None;
+                        }
+                    }
+                    Some(PendingLspRequest::Completion { .. })
+                    | Some(PendingLspRequest::SignatureHelp { .. }) => {}
+                    Some(PendingLspRequest::Rename { .. }) => {
+                        self.set_toast(
+                            ToastLevel::Warn,
+                            format!("Rename failed: {message}"),
+                            Duration::from_secs(4),
+                        );
+                    }
+                    Some(PendingLspRequest::CodeAction { .. }) => {
+                        self.set_toast(
+                            ToastLevel::Warn,
+                            format!("Code actions failed: {message}"),
+                            Duration::from_secs(4),
+                        );
+                    }
+                    Some(PendingLspRequest::Formatting { .. })
+                    | Some(PendingLspRequest::RangeFormatting { .. }) => {
+                        self.set_toast(
+                            ToastLevel::Warn,
+                            format!("Formatting failed: {message}"),
+                            Duration::from_secs(4),
+                        );
+                    }
+                    Some(PendingLspRequest::DocumentSymbol { .. }) => {
+                        if let Some(palette) = self.palette.as_mut()
+                            && palette.mode == PaletteMode::DocumentSymbols
+                        {
+                            palette.items.clear();
+                            palette.status = Some(format!("Document symbols failed: {message}"));
+                            self.set_toast(
+                                ToastLevel::Warn,
+                                format!("Document symbols failed: {message}"),
+                                Duration::from_secs(4),
+                            );
+                        }
+                    }
+                    Some(PendingLspRequest::Reference { .. }) => {
+                        if let Some(palette) = self.palette.as_mut()
+                            && palette.mode == PaletteMode::References
+                        {
+                            palette.items.clear();
+                            palette.status = Some(format!("References failed: {message}"));
+                            self.set_toast(
+                                ToastLevel::Warn,
+                                format!("References failed: {message}"),
+                                Duration::from_secs(4),
+                            );
+                        }
+                    }
+                    Some(PendingLspRequest::WorkspaceSymbols { generation }) => {
+                        if generation == self.workspace_symbols_generation {
+                            self.workspace_symbols_errors =
+                                self.workspace_symbols_errors.saturating_add(1);
+                            let still_pending = self.pending_lsp.values().any(|request| {
+                                matches!(
+                                    request,
+                                    PendingLspRequest::WorkspaceSymbols {
+                                        generation: pending_generation
+                                    } if *pending_generation == generation
+                                )
+                            });
+                            if !still_pending {
+                                self.workspace_symbols_completed = true;
+                            }
+                            self.refresh_palette_items();
+                            if !self.workspace_symbols_error_notified {
+                                self.workspace_symbols_error_notified = true;
+                                self.set_toast(
+                                    ToastLevel::Warn,
+                                    format!("Workspace symbols failed: {message}"),
+                                    Duration::from_secs(4),
+                                );
+                            }
+                        }
+                    }
+                    Some(PendingLspRequest::Declaration { .. })
+                    | Some(PendingLspRequest::Implementation { .. })
+                    | Some(PendingLspRequest::TypeDefinition { .. }) => {
+                        self.set_toast(
+                            ToastLevel::Warn,
+                            format!("LSP request failed: {message}"),
+                            Duration::from_secs(4),
+                        );
+                    }
+                    Some(_) => {
+                        self.set_toast(
+                            ToastLevel::Warn,
+                            format!("LSP request failed: {message}"),
+                            Duration::from_secs(4),
+                        );
                     }
                 }
-                Some(PendingLspRequest::Completion { .. })
-                | Some(PendingLspRequest::SignatureHelp { .. }) => {}
-                Some(PendingLspRequest::Rename { .. }) => {
-                    self.set_toast(
-                        ToastLevel::Warn,
-                        format!("Rename failed: {message}"),
-                        Duration::from_secs(4),
-                    );
-                }
-                Some(PendingLspRequest::CodeAction { .. }) => {
-                    self.set_toast(
-                        ToastLevel::Warn,
-                        format!("Code actions failed: {message}"),
-                        Duration::from_secs(4),
-                    );
-                }
-                Some(_) => {
-                    self.set_toast(
-                        ToastLevel::Warn,
-                        format!("LSP request failed: {message}"),
-                        Duration::from_secs(4),
-                    );
-                }
-            },
+            }
+            LspEvent::FormattingResult { request_id, edits } => {
+                self.handle_formatting_result(request_id, edits, false);
+            }
+            LspEvent::RangeFormattingResult { request_id, edits } => {
+                self.handle_formatting_result(request_id, edits, true);
+            }
+            LspEvent::DocumentSymbolsResult {
+                request_id,
+                symbols,
+            } => {
+                self.handle_document_symbols_result(request_id, symbols);
+            }
+            LspEvent::WorkspaceSymbolsResult {
+                request_id,
+                symbols,
+            } => {
+                self.handle_workspace_symbols_result(request_id, symbols);
+            }
+            LspEvent::ReferencesResult {
+                request_id,
+                locations,
+            } => {
+                self.handle_references_result(request_id, locations);
+            }
         }
     }
 
@@ -2220,23 +2564,30 @@ impl App {
 
     fn request_definition_at(&mut self, position: Option<Position>) {
         self.close_hover();
-        let Some((path, lsp_position)) = (|| {
-            let tab = self.active_tab()?;
-            let path = tab.document.path()?.to_path_buf();
-            let position = position.unwrap_or_else(|| tab.document.cursor());
-            let last_line = tab.document.line_count().saturating_sub(1);
-            let line = position.line.min(last_line);
-            let line_text = tab.document.buffer().line_text(line);
-            let character = char_col_to_utf16_col(&line_text, position.col);
-            Some((
-                path,
-                LspPosition {
-                    line: line as u32,
-                    character,
-                },
-            ))
-        })() else {
+        let Some(tab) = self.active_tab() else {
+            self.set_toast(
+                ToastLevel::Info,
+                "No active file for navigation",
+                Duration::from_secs(2),
+            );
             return;
+        };
+        let Some(path) = tab.document.path().map(PathBuf::from) else {
+            self.set_toast(
+                ToastLevel::Info,
+                "Save the file before navigation",
+                Duration::from_secs(2),
+            );
+            return;
+        };
+        let position = position.unwrap_or_else(|| tab.document.cursor());
+        let last_line = tab.document.line_count().saturating_sub(1);
+        let line = position.line.min(last_line);
+        let line_text = tab.document.buffer().line_text(line);
+        let character = char_col_to_utf16_col(&line_text, position.col);
+        let lsp_position = LspPosition {
+            line: line as u32,
+            character,
         };
         let path_key = kurode_review::normalize_path_key(&path);
         if let Some(id) = {
@@ -2252,6 +2603,572 @@ impl App {
                 Duration::from_secs(2),
             );
         }
+    }
+
+    fn request_navigation(&mut self, kind: NavigationKind) {
+        self.close_hover();
+        let Some(tab) = self.active_tab() else {
+            self.set_toast(
+                ToastLevel::Info,
+                "No active file for navigation",
+                Duration::from_secs(2),
+            );
+            return;
+        };
+        let Some(path) = tab.document.path().map(PathBuf::from) else {
+            self.set_toast(
+                ToastLevel::Info,
+                "Save the file before navigation",
+                Duration::from_secs(2),
+            );
+            return;
+        };
+        let cursor = tab.document.cursor();
+        let line_text = tab.document.buffer().line_text(cursor.line);
+        let lsp_position = LspPosition {
+            line: cursor.line as u32,
+            character: char_col_to_utf16_col(&line_text, cursor.col),
+        };
+        let path_key = kurode_review::normalize_path_key(&path);
+        self.flush_lsp_change_for_path(&path);
+        let request_id = match kind {
+            NavigationKind::Declaration => self.lsp.declaration(&path, lsp_position),
+            NavigationKind::Implementation => self.lsp.implementation(&path, lsp_position),
+            NavigationKind::TypeDefinition => self.lsp.type_definition(&path, lsp_position),
+        };
+        if let Some(id) = request_id {
+            let pending = match kind {
+                NavigationKind::Declaration => PendingLspRequest::Declaration { path_key },
+                NavigationKind::Implementation => PendingLspRequest::Implementation { path_key },
+                NavigationKind::TypeDefinition => PendingLspRequest::TypeDefinition { path_key },
+            };
+            self.pending_lsp.insert(id, pending);
+        } else {
+            let label = match kind {
+                NavigationKind::Declaration => "declaration",
+                NavigationKind::Implementation => "implementation",
+                NavigationKind::TypeDefinition => "type definition",
+            };
+            self.set_toast(
+                ToastLevel::Info,
+                format!("LSP server unavailable for {label}"),
+                Duration::from_secs(2),
+            );
+        }
+    }
+
+    fn handle_navigation_result(
+        &mut self,
+        request_id: u64,
+        kind: NavigationKind,
+        locations: Vec<LspLocation>,
+    ) {
+        let Some(pending) = self.pending_lsp.remove(&request_id) else {
+            return;
+        };
+        let path_key = match (pending, kind) {
+            (PendingLspRequest::Declaration { path_key }, NavigationKind::Declaration)
+            | (PendingLspRequest::Implementation { path_key }, NavigationKind::Implementation)
+            | (PendingLspRequest::TypeDefinition { path_key }, NavigationKind::TypeDefinition) => {
+                path_key
+            }
+            _ => return,
+        };
+        if !self.active_path_matches(&path_key) || self.has_modal_overlay() {
+            return;
+        }
+        if let Some(location) = locations.into_iter().next() {
+            self.jump_to_definition(location);
+        } else {
+            let message = match kind {
+                NavigationKind::Declaration => "No declaration found",
+                NavigationKind::Implementation => "No implementation found",
+                NavigationKind::TypeDefinition => "No type definition found",
+            };
+            self.set_toast(ToastLevel::Info, message, Duration::from_secs(2));
+        }
+    }
+
+    fn cancel_inflight_formatting(&mut self) {
+        self.cancel_pending_lsp(|request| {
+            matches!(
+                request,
+                PendingLspRequest::Formatting { .. } | PendingLspRequest::RangeFormatting { .. }
+            )
+        });
+    }
+
+    fn request_format_document(&mut self) {
+        self.cancel_inflight_formatting();
+        let Some(tab) = self.active_tab() else {
+            self.set_toast(
+                ToastLevel::Info,
+                "No active file to format",
+                Duration::from_secs(2),
+            );
+            return;
+        };
+        let Some(path) = tab.document.path().map(PathBuf::from) else {
+            self.set_toast(
+                ToastLevel::Info,
+                "Save the file before formatting",
+                Duration::from_secs(2),
+            );
+            return;
+        };
+        let revision = tab.document.buffer().revision();
+        let options = FormattingOptions::new(
+            self.config.editor.tab_size as u32,
+            self.config.editor.insert_spaces,
+        );
+        let path_key = kurode_review::normalize_path_key(&path);
+        self.flush_lsp_change_for_path(&path);
+        if let Some(id) = self.lsp.formatting(&path, options) {
+            self.pending_lsp
+                .insert(id, PendingLspRequest::Formatting { path_key, revision });
+        } else {
+            self.set_toast(
+                ToastLevel::Info,
+                "LSP server unavailable for formatting",
+                Duration::from_secs(2),
+            );
+        }
+    }
+
+    fn request_format_selection(&mut self) {
+        self.cancel_inflight_formatting();
+        let Some(tab) = self.active_tab() else {
+            self.set_toast(
+                ToastLevel::Info,
+                "No active file to format",
+                Duration::from_secs(2),
+            );
+            return;
+        };
+        let Some(path) = tab.document.path().map(PathBuf::from) else {
+            self.set_toast(
+                ToastLevel::Info,
+                "Save the file before formatting",
+                Duration::from_secs(2),
+            );
+            return;
+        };
+        let selected = self.active_tab().and_then(|tab| {
+            let buffer = tab.document.buffer();
+            let selection = buffer.selection()?;
+            if selection.is_empty() {
+                return None;
+            }
+            let start = editor_position_to_lsp_position(buffer, selection.start);
+            let end = editor_position_to_lsp_position(buffer, selection.end);
+            let range = if (start.line, start.character) <= (end.line, end.character) {
+                LspRange { start, end }
+            } else {
+                LspRange {
+                    start: end,
+                    end: start,
+                }
+            };
+            Some((range, buffer.revision()))
+        });
+        let Some((range, revision)) = selected else {
+            self.set_toast(
+                ToastLevel::Info,
+                "Select text to format first",
+                Duration::from_secs(2),
+            );
+            return;
+        };
+        let options = FormattingOptions::new(
+            self.config.editor.tab_size as u32,
+            self.config.editor.insert_spaces,
+        );
+        let path_key = kurode_review::normalize_path_key(&path);
+        self.flush_lsp_change_for_path(&path);
+        if let Some(id) = self.lsp.range_formatting(&path, range, options) {
+            self.pending_lsp.insert(
+                id,
+                PendingLspRequest::RangeFormatting { path_key, revision },
+            );
+        } else {
+            self.set_toast(
+                ToastLevel::Info,
+                "LSP server unavailable for formatting",
+                Duration::from_secs(2),
+            );
+        }
+    }
+
+    fn handle_formatting_result(&mut self, request_id: u64, edits: Vec<LspTextEdit>, range: bool) {
+        let Some(pending) = self.pending_lsp.remove(&request_id) else {
+            return;
+        };
+        let (path_key, revision) = match (pending, range) {
+            (PendingLspRequest::Formatting { path_key, revision }, false)
+            | (PendingLspRequest::RangeFormatting { path_key, revision }, true) => {
+                (path_key, revision)
+            }
+            _ => return,
+        };
+        let Some((active_path, active_revision)) = self.active_tab().and_then(|tab| {
+            let path = PathBuf::from(tab.document.path()?);
+            Some((path, tab.document.buffer().revision()))
+        }) else {
+            self.set_toast(
+                ToastLevel::Info,
+                "Formatting skipped: document changed",
+                Duration::from_secs(2),
+            );
+            return;
+        };
+        if kurode_review::normalize_path_key(&active_path) != path_key
+            || active_revision != revision
+        {
+            self.set_toast(
+                ToastLevel::Info,
+                "Formatting skipped: document changed",
+                Duration::from_secs(2),
+            );
+            return;
+        }
+        if edits.is_empty() {
+            self.set_toast(
+                ToastLevel::Info,
+                "Already formatted",
+                Duration::from_secs(2),
+            );
+            return;
+        }
+        if !self
+            .active_tab()
+            .is_some_and(|tab| validate_formatting_edits(tab.document.buffer(), &edits))
+        {
+            self.set_toast(
+                ToastLevel::Warn,
+                "Formatting failed: invalid edit range",
+                Duration::from_secs(4),
+            );
+            return;
+        }
+        let file_name = active_path
+            .file_name()
+            .map(|name| name.to_string_lossy().into_owned())
+            .unwrap_or_else(|| active_path.display().to_string());
+        let edit = WorkspaceEdit {
+            edits: vec![TextDocumentEdit {
+                path: active_path,
+                edits,
+                version: None,
+            }],
+        };
+        match self.apply_workspace_edit(&edit) {
+            Ok((_, 0)) => {
+                self.set_toast(
+                    ToastLevel::Warn,
+                    "Formatting failed: edits could not be applied",
+                    Duration::from_secs(4),
+                );
+            }
+            Ok((_, applied)) => {
+                if self.find.is_some() {
+                    self.recompute_find(false);
+                }
+                self.set_toast(
+                    ToastLevel::Info,
+                    format!("Formatted {file_name} ({applied} edit(s))"),
+                    Duration::from_secs(2),
+                );
+            }
+            Err(error) => {
+                self.set_toast(
+                    ToastLevel::Warn,
+                    format!("Formatting failed: {error}"),
+                    Duration::from_secs(4),
+                );
+            }
+        }
+    }
+
+    fn request_document_symbols(&mut self) {
+        self.cancel_palette_requests();
+        let Some(tab) = self.active_tab() else {
+            self.set_toast(
+                ToastLevel::Info,
+                "No active file for document symbols",
+                Duration::from_secs(2),
+            );
+            return;
+        };
+        let Some(path) = tab.document.path().map(PathBuf::from) else {
+            self.set_toast(
+                ToastLevel::Info,
+                "Save the file before showing document symbols",
+                Duration::from_secs(2),
+            );
+            return;
+        };
+        let path_key = kurode_review::normalize_path_key(&path);
+        self.document_symbols.clear();
+        self.flush_lsp_change_for_path(&path);
+        if let Some(id) = self.lsp.document_symbols(&path) {
+            self.pending_lsp
+                .insert(id, PendingLspRequest::DocumentSymbol { path_key });
+            self.top_menu = None;
+            self.palette = Some(PaletteState {
+                mode: PaletteMode::DocumentSymbols,
+                query: String::new(),
+                selected: 0,
+                items: Vec::new(),
+                status: Some("Loading document symbols...".to_owned()),
+            });
+        } else {
+            self.set_toast(
+                ToastLevel::Info,
+                "LSP server unavailable for document symbols",
+                Duration::from_secs(2),
+            );
+        }
+    }
+
+    fn handle_document_symbols_result(&mut self, request_id: u64, symbols: Vec<DocumentSymbol>) {
+        let Some(PendingLspRequest::DocumentSymbol { path_key }) =
+            self.pending_lsp.remove(&request_id)
+        else {
+            return;
+        };
+        if self.palette.as_ref().map(|palette| palette.mode) != Some(PaletteMode::DocumentSymbols) {
+            return;
+        }
+        if !self.active_path_matches(&path_key) {
+            return;
+        }
+        let Some(path) = self
+            .active_tab()
+            .and_then(|tab| tab.document.path().map(PathBuf::from))
+        else {
+            return;
+        };
+        let mut candidates = Vec::new();
+        flatten_document_symbols(&symbols, &path, 0, &mut candidates);
+        self.document_symbols = candidates;
+        self.refresh_palette_items();
+    }
+
+    fn open_workspace_symbols(&mut self) {
+        self.cancel_palette_requests();
+        self.top_menu = None;
+        self.palette = Some(PaletteState {
+            mode: PaletteMode::WorkspaceSymbols,
+            query: String::new(),
+            selected: 0,
+            items: Vec::new(),
+            status: Some("Searching workspace symbols...".to_owned()),
+        });
+        self.request_workspace_symbols("");
+    }
+
+    fn request_workspace_symbols(&mut self, query: &str) {
+        self.cancel_pending_lsp(|request| {
+            matches!(request, PendingLspRequest::WorkspaceSymbols { .. })
+        });
+        self.workspace_symbols_generation = self.workspace_symbols_generation.wrapping_add(1);
+        let generation = self.workspace_symbols_generation;
+        self.workspace_symbols_completed = false;
+        self.workspace_symbols_unavailable = false;
+        self.workspace_symbols_errors = 0;
+        self.workspace_symbols_error_notified = false;
+        self.workspace_symbols_candidates.clear();
+        self.workspace_symbols_seen.clear();
+        let ids = self.lsp.workspace_symbols(query);
+        if ids.is_empty() {
+            self.workspace_symbols_completed = true;
+            self.workspace_symbols_unavailable = true;
+        } else {
+            for id in ids {
+                self.pending_lsp
+                    .insert(id, PendingLspRequest::WorkspaceSymbols { generation });
+            }
+        }
+        if self
+            .palette
+            .as_ref()
+            .is_some_and(|palette| palette.mode == PaletteMode::WorkspaceSymbols)
+        {
+            self.refresh_palette_items();
+        }
+    }
+
+    fn palette_query_changed(&mut self) {
+        if self
+            .palette
+            .as_ref()
+            .is_some_and(|palette| palette.mode == PaletteMode::WorkspaceSymbols)
+        {
+            let query = self
+                .palette
+                .as_ref()
+                .map(|palette| palette.query.clone())
+                .unwrap_or_default();
+            self.request_workspace_symbols(&query);
+        } else {
+            self.refresh_palette_items();
+        }
+    }
+
+    fn workspace_symbol_candidate(&self, symbol: &WorkspaceSymbol) -> LocationCandidate {
+        let relative = lexical_relative_display(&self.workspace_root, &symbol.location.path);
+        let line = symbol.location.range.start.line + 1;
+        let character = symbol.location.range.start.character + 1;
+        let container = symbol
+            .container_name
+            .as_deref()
+            .filter(|name| !name.is_empty());
+        let hint = match container {
+            Some(container) => format!("{container} · {relative}:{line}:{character}"),
+            None => format!("{relative}:{line}:{character}"),
+        };
+        let search_text = format!(
+            "{} {} {}",
+            symbol.name,
+            container.unwrap_or_default(),
+            relative
+        );
+        LocationCandidate {
+            label: symbol.name.clone(),
+            hint,
+            icon: symbol_kind_glyph(symbol.kind).to_owned(),
+            search_text,
+            location: symbol.location.clone(),
+        }
+    }
+
+    fn handle_workspace_symbols_result(&mut self, request_id: u64, symbols: Vec<WorkspaceSymbol>) {
+        let Some(PendingLspRequest::WorkspaceSymbols { generation }) =
+            self.pending_lsp.remove(&request_id)
+        else {
+            return;
+        };
+        if generation != self.workspace_symbols_generation {
+            return;
+        }
+        for symbol in &symbols {
+            let key = (
+                kurode_review::normalize_path_key(&symbol.location.path),
+                symbol.location.range.start.line,
+                symbol.location.range.start.character,
+                symbol.name.clone(),
+            );
+            if !self.workspace_symbols_seen.insert(key) {
+                continue;
+            }
+            let candidate = self.workspace_symbol_candidate(symbol);
+            self.workspace_symbols_candidates.push(candidate);
+        }
+        self.refresh_palette_items();
+        let still_pending = self.pending_lsp.values().any(|request| {
+            matches!(
+                request,
+                PendingLspRequest::WorkspaceSymbols { generation: pending_generation }
+                    if *pending_generation == generation
+            )
+        });
+        if !still_pending {
+            self.workspace_symbols_completed = true;
+            self.refresh_palette_items();
+        }
+    }
+
+    fn request_references(&mut self) {
+        self.cancel_palette_requests();
+        let Some(tab) = self.active_tab() else {
+            self.set_toast(
+                ToastLevel::Info,
+                "No active file for references",
+                Duration::from_secs(2),
+            );
+            return;
+        };
+        let Some(path) = tab.document.path().map(PathBuf::from) else {
+            self.set_toast(
+                ToastLevel::Info,
+                "Save the file before finding references",
+                Duration::from_secs(2),
+            );
+            return;
+        };
+        let cursor = tab.document.cursor();
+        let line_text = tab.document.buffer().line_text(cursor.line);
+        let lsp_position = LspPosition {
+            line: cursor.line as u32,
+            character: char_col_to_utf16_col(&line_text, cursor.col),
+        };
+        let path_key = kurode_review::normalize_path_key(&path);
+        self.references.clear();
+        self.flush_lsp_change_for_path(&path);
+        if let Some(id) = self.lsp.references(&path, lsp_position, true) {
+            self.pending_lsp
+                .insert(id, PendingLspRequest::Reference { path_key });
+        } else {
+            self.set_toast(
+                ToastLevel::Info,
+                "LSP server unavailable for references",
+                Duration::from_secs(2),
+            );
+        }
+    }
+
+    fn handle_references_result(&mut self, request_id: u64, locations: Vec<LspLocation>) {
+        let Some(PendingLspRequest::Reference { path_key }) = self.pending_lsp.remove(&request_id)
+        else {
+            return;
+        };
+        if !self.active_path_matches(&path_key) || self.has_modal_overlay() {
+            return;
+        }
+        let mut seen: HashSet<(PathBuf, u32, u32)> = HashSet::new();
+        let mut candidates = Vec::new();
+        for location in locations {
+            let key = (
+                kurode_review::normalize_path_key(&location.path),
+                location.range.start.line,
+                location.range.start.character,
+            );
+            if !seen.insert(key) {
+                continue;
+            }
+            let relative = lexical_relative_display(&self.workspace_root, &location.path);
+            let hint = format!(
+                "L:{} C:{}",
+                location.range.start.line + 1,
+                location.range.start.character + 1
+            );
+            let search_text = format!("{relative} {hint}");
+            candidates.push(LocationCandidate {
+                label: relative,
+                hint,
+                icon: "↗".to_owned(),
+                search_text,
+                location,
+            });
+        }
+        if candidates.is_empty() {
+            self.set_toast(
+                ToastLevel::Info,
+                "No references found",
+                Duration::from_secs(2),
+            );
+            return;
+        }
+        self.references = candidates;
+        self.top_menu = None;
+        self.palette = Some(PaletteState {
+            mode: PaletteMode::References,
+            query: String::new(),
+            selected: 0,
+            items: Vec::new(),
+            status: None,
+        });
+        self.refresh_palette_items();
     }
 
     fn request_hover_at_cursor(&mut self) {
@@ -2370,10 +3287,811 @@ impl App {
         self.ui.layout_state.bottom_panel_open && self.current_layout().bottom_panel.is_some()
     }
 
+    fn panel_visible_for(&self, tab: BottomPanelTab) -> bool {
+        self.ui.layout_state.bottom_panel_open
+            && self.ui.layout_state.bottom_panel_tab == tab
+            && self.current_layout().bottom_panel.is_some()
+    }
+
+    fn close_bottom_panel(&mut self) {
+        self.ui.layout_state.set_bottom_panel_open(false);
+        self.problems_focused = false;
+        self.output_focused = false;
+        self.panel_terminal_focused = false;
+        self.schedule_pty_resize();
+    }
+
+    fn push_output(&mut self, level: LogLevel, source: &'static str, message: impl Into<String>) {
+        while self.output_log.len() >= MAX_OUTPUT_ENTRIES {
+            self.output_log.pop_front();
+        }
+        self.output_log.push_back(OutputEntry {
+            level,
+            source,
+            message: message.into(),
+        });
+    }
+
+    fn bottom_panel_content_rows(&self) -> usize {
+        self.current_layout()
+            .bottom_panel
+            .map(|panel| panel.height.saturating_sub(2).max(1) as usize)
+            .unwrap_or(5)
+    }
+
+    fn bottom_panel_terminal_size(&self) -> Option<(u16, u16)> {
+        let panel = self.current_layout().bottom_panel?;
+        Some((panel.width.max(1), panel.height.saturating_sub(2).max(1)))
+    }
+
+    fn ensure_panel_terminal(&mut self) {
+        if let Some(id) = self.panel_terminal
+            && self.terminals.contains(id)
+            && !self.terminals.is_exited(id)
+        {
+            self.panel_terminal_spawn_failed = false;
+            return;
+        }
+        if let Some(old) = self.panel_terminal.take() {
+            self.terminals.close(old);
+            self.terminal_states.remove(&old);
+        }
+        let preset = self.config.resolve_preset("shell").cloned();
+        let (name, icon, cmd, args) = match preset {
+            Some(preset) => (preset.name, preset.icon, preset.cmd, preset.args),
+            None => (
+                "Terminal".to_owned(),
+                "".to_owned(),
+                "auto".to_owned(),
+                Vec::new(),
+            ),
+        };
+        let resolved = match resolve_command(&cmd, &args) {
+            Ok(resolved) => resolved,
+            Err(error) => {
+                let message = format!("Failed to start terminal: {error}");
+                self.panel_terminal_spawn_failed = true;
+                self.push_output(LogLevel::Error, "Terminal", message.clone());
+                self.set_toast(ToastLevel::Error, message, Duration::from_secs(4));
+                return;
+            }
+        };
+        let (cols, rows) = self.bottom_panel_terminal_size().unwrap_or((80, 10));
+        let options = SpawnOptions {
+            name: name.clone(),
+            icon,
+            command: resolved,
+            cwd: self.workspace_root.clone(),
+            cols,
+            rows,
+            scrollback: self.config.terminal.scrollback_lines,
+            cell_width: self.config.terminal.cell_width_px,
+            cell_height: self.config.terminal.cell_height_px,
+            palette: self.ui.theme.terminal.clone(),
+        };
+        match self.terminals.spawn(options) {
+            Ok(id) => {
+                self.panel_terminal = Some(id);
+                self.panel_terminal_spawn_failed = false;
+                self.terminal_states.insert(id, ActivityState::Ready);
+                self.push_output(LogLevel::Info, "Terminal", format!("Started {name}"));
+                self.schedule_pty_resize();
+            }
+            Err(error) => {
+                let message = format!("Failed to start terminal: {error}");
+                self.panel_terminal_spawn_failed = true;
+                self.push_output(LogLevel::Error, "Terminal", message.clone());
+                self.set_toast(ToastLevel::Error, message, Duration::from_secs(4));
+            }
+        }
+    }
+
+    fn handle_output_key(&mut self, key: KeyEvent) {
+        let total = self.output_log.len();
+        let page = self.bottom_panel_content_rows();
+        let max_scroll = total.saturating_sub(page);
+        match key.code {
+            KeyCode::Esc => self.close_bottom_panel(),
+            KeyCode::Up | KeyCode::Char('k') if key.modifiers.is_empty() => {
+                self.output_scroll = self.output_scroll.saturating_add(1).min(max_scroll);
+            }
+            KeyCode::Down | KeyCode::Char('j') if key.modifiers.is_empty() => {
+                self.output_scroll = self.output_scroll.saturating_sub(1);
+            }
+            KeyCode::PageUp => {
+                self.output_scroll = self.output_scroll.saturating_add(page).min(max_scroll);
+            }
+            KeyCode::PageDown => {
+                self.output_scroll = self.output_scroll.saturating_sub(page);
+            }
+            KeyCode::Home => self.output_scroll = max_scroll,
+            KeyCode::End => self.output_scroll = 0,
+            _ => {}
+        }
+    }
+
+    fn handle_panel_terminal_key(&mut self, key: KeyEvent) {
+        let Some(id) = self.panel_terminal else {
+            if key.code == KeyCode::Enter {
+                self.ensure_panel_terminal();
+            }
+            return;
+        };
+        if self.terminals.is_exited(id) {
+            if key.code == KeyCode::Enter {
+                self.ensure_panel_terminal();
+                if self.panel_terminal.is_some() {
+                    self.panel_terminal_focused = true;
+                }
+            }
+            return;
+        }
+        let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+        let alt = key.modifiers.contains(KeyModifiers::ALT);
+        let shift = key.modifiers.contains(KeyModifiers::SHIFT);
+        if shift
+            && !ctrl
+            && !alt
+            && let Some(modes) = self.terminals.modes(id)
+            && !modes.alt_screen
+        {
+            let page = self.bottom_panel_content_rows().max(1) as i32;
+            match key.code {
+                KeyCode::PageUp => {
+                    let _ = self.terminals.scroll(id, page);
+                    return;
+                }
+                KeyCode::PageDown => {
+                    let _ = self.terminals.scroll(id, -page);
+                    return;
+                }
+                KeyCode::End => {
+                    let _ = self.terminals.scroll_to_bottom(id);
+                    return;
+                }
+                _ => {}
+            }
+        }
+        if ctrl && !alt && matches!(key.code, KeyCode::Char('v') | KeyCode::Char('V')) {
+            self.paste_clipboard_into_panel_terminal();
+            return;
+        }
+        let modes = self.terminals.modes(id).unwrap_or_default();
+        if let Some(bytes) = encode_key_event(&key, &modes) {
+            let _ = self.terminals.scroll_to_bottom(id);
+            let _ = self.terminals.write(id, &bytes);
+        }
+    }
+
+    fn paste_clipboard_into_panel_terminal(&mut self) {
+        let Some(id) = self.panel_terminal else {
+            return;
+        };
+        let text = match self.read_clipboard_text() {
+            Ok(text) => text,
+            Err(error) => {
+                self.set_toast(
+                    ToastLevel::Warn,
+                    format!("Clipboard unavailable: {error}"),
+                    Duration::from_secs(3),
+                );
+                return;
+            }
+        };
+        let _ = self.terminals.scroll_to_bottom(id);
+        if let Err(error) = self.terminals.paste(id, &text) {
+            let message = format!("Paste failed: {error}");
+            self.push_output(LogLevel::Warn, "Terminal", message.clone());
+            self.set_toast(ToastLevel::Warn, message, Duration::from_secs(3));
+        }
+    }
+
+    fn scm_absolute_path(&self, path: &Path) -> PathBuf {
+        if path.is_absolute() {
+            path.to_path_buf()
+        } else if let Some(repo) = self.scm.as_ref() {
+            repo.root().join(path)
+        } else {
+            self.workspace_root.join(path)
+        }
+    }
+
+    fn refresh_scm_status(&mut self) {
+        self.scm_generation = self.scm_generation.wrapping_add(1);
+        self.scm_refresh_again = false;
+        if self.scm.is_none() {
+            self.scm = ScmRepository::discover(&self.workspace_root);
+        }
+        let result = self.scm.as_ref().map(|repo| {
+            let root = repo.root().to_path_buf();
+            (root, repo.status().map_err(|error| error.to_string()))
+        });
+        match result {
+            Some((root, result)) => self.apply_scm_status_result(Some(root), result),
+            None => self.apply_scm_status_result(None, Ok(ScmStatus::default())),
+        }
+    }
+
+    fn schedule_scm_refresh(&mut self) {
+        if self.scm_inflight.is_some() {
+            self.scm_refresh_again = true;
+            return;
+        }
+        let generation = self.scm_generation.wrapping_add(1);
+        self.scm_generation = generation;
+        self.scm_inflight = Some(generation);
+        self.scm_refresh_again = false;
+        let workspace = self.workspace_root.clone();
+        let tx = self.scm_tx.clone();
+        std::thread::spawn(move || {
+            let event = match ScmRepository::discover(&workspace) {
+                Some(repo) => {
+                    let root = repo.root().to_path_buf();
+                    let result = repo.status().map_err(|error| error.to_string());
+                    ScmEvent::StatusReady {
+                        generation,
+                        repo_root: Some(root),
+                        result,
+                    }
+                }
+                None => ScmEvent::StatusReady {
+                    generation,
+                    repo_root: None,
+                    result: Ok(ScmStatus::default()),
+                },
+            };
+            let _ = tx.send(event);
+        });
+    }
+
+    pub fn handle_scm_event(&mut self, event: ScmEvent) {
+        match event {
+            ScmEvent::StatusReady {
+                generation,
+                repo_root,
+                result,
+            } => {
+                if self.scm_inflight == Some(generation) {
+                    self.scm_inflight = None;
+                }
+                if generation == self.scm_generation {
+                    self.apply_scm_status_result(repo_root, result);
+                }
+                if self.scm_refresh_again {
+                    self.scm_refresh_again = false;
+                    if self.scm_inflight.is_none() {
+                        self.schedule_scm_refresh();
+                    }
+                }
+            }
+        }
+    }
+
+    fn apply_scm_status_result(
+        &mut self,
+        repo_root: Option<PathBuf>,
+        result: Result<ScmStatus, String>,
+    ) {
+        match repo_root {
+            None => {
+                self.scm = None;
+                self.scm_status = None;
+                self.scm_error = None;
+                self.scm_selected = 0;
+            }
+            Some(root) => {
+                let needs_open = self
+                    .scm
+                    .as_ref()
+                    .map(|repo| repo.root() != root.as_path())
+                    .unwrap_or(true);
+                if needs_open {
+                    match ScmRepository::open(&root) {
+                        Ok(repo) => self.scm = Some(repo),
+                        Err(error) => {
+                            self.scm = None;
+                            self.scm_status = None;
+                            self.scm_selected = 0;
+                            self.scm_error = Some(error.to_string());
+                            self.refresh_git_diff_view();
+                            return;
+                        }
+                    }
+                }
+                match result {
+                    Ok(status) => {
+                        let count = status.change_count();
+                        self.scm_selected = if count == 0 {
+                            0
+                        } else {
+                            self.scm_selected.min(count - 1)
+                        };
+                        self.scm_status = Some(status);
+                        self.scm_error = None;
+                    }
+                    Err(error) => {
+                        self.scm_status = None;
+                        self.scm_selected = 0;
+                        self.scm_error = Some(error);
+                    }
+                }
+            }
+        }
+        self.refresh_git_diff_view();
+    }
+
+    fn scm_entry_at(&self, index: usize) -> Option<(ScmGroup, PathBuf)> {
+        let status = self.scm_status.as_ref()?;
+        let entries = status.grouped_entries();
+        let entry = entries.get(index)?;
+        Some((entry.group, entry.change.path.clone()))
+    }
+
+    fn scm_move_selection(&mut self, delta: i32, count: usize) {
+        if count == 0 {
+            self.scm_selected = 0;
+            return;
+        }
+        let current = self.scm_selected.min(count - 1) as i32;
+        self.scm_selected = (current + delta).clamp(0, (count - 1) as i32) as usize;
+    }
+
+    fn scm_toggle_stage_at(&mut self, index: usize) {
+        let Some((group, path)) = self.scm_entry_at(index) else {
+            return;
+        };
+        let Some(repo) = self.scm.as_ref() else {
+            return;
+        };
+        let result = if group.is_staged() {
+            repo.unstage(std::slice::from_ref(&path))
+        } else {
+            repo.stage(std::slice::from_ref(&path))
+        };
+        match result {
+            Ok(()) => {
+                let verb = if group.is_staged() {
+                    "Unstaged"
+                } else {
+                    "Staged"
+                };
+                self.push_output(LogLevel::Info, "Git", format!("{verb} {}", path.display()));
+                self.refresh_scm_status();
+                if let Some(new_index) = self.scm_status.as_ref().and_then(|status| {
+                    status
+                        .grouped_entries()
+                        .iter()
+                        .position(|entry| entry.change.path == path)
+                }) {
+                    self.scm_selected = new_index;
+                }
+                self.schedule_git_refresh();
+            }
+            Err(error) => {
+                let verb = if group.is_staged() {
+                    "unstage"
+                } else {
+                    "stage"
+                };
+                let message = format!("Git {verb} failed: {error}");
+                self.push_output(LogLevel::Error, "Git", message.clone());
+                self.set_toast(ToastLevel::Error, message, Duration::from_secs(4));
+            }
+        }
+    }
+
+    fn scm_open_entry(&mut self, index: usize) {
+        let Some((_, path)) = self.scm_entry_at(index) else {
+            return;
+        };
+        let absolute = self.scm_absolute_path(&path);
+        self.scm_selected = index;
+        self.scm_commit_focused = false;
+        self.open_file(absolute);
+        self.set_focus(Focus::Editor);
+    }
+
+    fn open_scm_diff(&mut self, index: usize) {
+        let Some((group, path)) = self.scm_entry_at(index) else {
+            return;
+        };
+        let Some(repo) = self.scm.as_ref() else {
+            return;
+        };
+        let result = repo.file_diff(&path, group);
+        match result {
+            Ok(diff) => {
+                let absolute = self.scm_absolute_path(&path);
+                let key = self.review.key(&absolute);
+                let relative = lexical_relative_display(&self.workspace_root, &absolute);
+                let layout = self
+                    .diff_view
+                    .as_ref()
+                    .map(|view| view.layout)
+                    .unwrap_or_default();
+                self.close_find();
+                self.diff_view = Some(DiffViewState {
+                    path: key.clone(),
+                    relative,
+                    layout,
+                    scroll: 0,
+                    git: Some(GitDiffData {
+                        open_path: absolute.clone(),
+                        group,
+                        old_label: diff.old_label,
+                        new_label: diff.new_label,
+                        review: FileReview {
+                            path: absolute,
+                            disk_text: diff.new_text,
+                            line_ending: LineEnding::Lf,
+                            hunks: diff.hunks,
+                        },
+                    }),
+                });
+                self.hunk_selection.insert(key, 0);
+                self.scm_selected = index;
+                self.scm_commit_focused = false;
+                self.set_focus(Focus::Editor);
+            }
+            Err(kurode_review::ScmError::NonText { .. }) => {
+                self.diff_view = None;
+                let message = "Binary or non-UTF-8 file cannot be shown as a text diff";
+                self.push_output(LogLevel::Warn, "Git", message);
+                self.set_toast(ToastLevel::Warn, message, Duration::from_secs(3));
+            }
+            Err(error) => {
+                self.diff_view = None;
+                let message = format!("Git diff failed: {error}");
+                self.push_output(LogLevel::Error, "Git", message.clone());
+                self.set_toast(ToastLevel::Error, message, Duration::from_secs(4));
+            }
+        }
+    }
+
+    fn toggle_git_diff_stage(&mut self) {
+        let Some((open_path, group)) = self
+            .diff_view
+            .as_ref()
+            .and_then(|diff| diff.git.as_ref())
+            .map(|git| (git.open_path.clone(), git.group))
+        else {
+            self.set_toast(
+                ToastLevel::Warn,
+                "No Git diff is open to stage",
+                Duration::from_secs(3),
+            );
+            return;
+        };
+        if self.scm_error.is_some() {
+            self.set_toast(
+                ToastLevel::Warn,
+                "Source control error — press r to refresh",
+                Duration::from_secs(3),
+            );
+            return;
+        }
+        let Some(root) = self.scm.as_ref().map(|repo| repo.root().to_path_buf()) else {
+            self.set_toast(
+                ToastLevel::Warn,
+                "No Git repository in workspace",
+                Duration::from_secs(3),
+            );
+            return;
+        };
+        let Some(index) = self.scm_status.as_ref().and_then(|status| {
+            status.grouped_entries().iter().position(|entry| {
+                entry.group == group && paths_match(&root.join(&entry.change.path), &open_path)
+            })
+        }) else {
+            self.set_toast(
+                ToastLevel::Warn,
+                "File is no longer listed in Source Control — press r to refresh",
+                Duration::from_secs(3),
+            );
+            return;
+        };
+        self.scm_toggle_stage_at(index);
+    }
+
+    fn open_git_diff_file(&mut self) {
+        let Some(path) = self
+            .diff_view
+            .as_ref()
+            .and_then(|diff| diff.git.as_ref())
+            .map(|git| git.open_path.clone())
+        else {
+            return;
+        };
+        if !path.exists() {
+            self.set_toast(
+                ToastLevel::Warn,
+                format!("File no longer exists: {}", path.display()),
+                Duration::from_secs(3),
+            );
+            return;
+        }
+        self.diff_view = None;
+        self.open_file(path);
+    }
+
+    fn git_diff_active(&self) -> bool {
+        self.diff_view
+            .as_ref()
+            .is_some_and(|diff| diff.git.is_some())
+    }
+
+    fn git_diff_action_guard(&mut self) -> bool {
+        if self.git_diff_active() {
+            self.set_toast(
+                ToastLevel::Info,
+                "Git diff view — stage or discard changes from Source Control",
+                Duration::from_secs(2),
+            );
+            true
+        } else {
+            false
+        }
+    }
+
+    fn refresh_git_diff_view(&mut self) {
+        let Some((open_path, current_group)) = self
+            .diff_view
+            .as_ref()
+            .and_then(|diff| diff.git.as_ref())
+            .map(|git| (git.open_path.clone(), git.group))
+        else {
+            return;
+        };
+        let Some(root) = self.scm.as_ref().map(|repo| repo.root().to_path_buf()) else {
+            self.diff_view = None;
+            return;
+        };
+        let matching = match self.scm_status.as_ref() {
+            Some(status) => {
+                let matches: Vec<(ScmGroup, PathBuf)> = status
+                    .grouped_entries()
+                    .into_iter()
+                    .filter(|entry| paths_match(&root.join(&entry.change.path), &open_path))
+                    .map(|entry| (entry.group, entry.change.path.clone()))
+                    .collect();
+                if let Some(exact) = matches.iter().find(|(group, _)| *group == current_group) {
+                    Some(exact.clone())
+                } else if matches.len() == 1 {
+                    matches.into_iter().next()
+                } else {
+                    None
+                }
+            }
+            None => None,
+        };
+        let Some((group, path)) = matching else {
+            self.diff_view = None;
+            return;
+        };
+        let result = match self.scm.as_ref() {
+            Some(repo) => repo.file_diff(&path, group),
+            None => {
+                self.diff_view = None;
+                return;
+            }
+        };
+        match result {
+            Ok(diff) => {
+                let absolute = root.join(&path);
+                if let Some(git) = self.diff_view.as_mut().and_then(|view| view.git.as_mut()) {
+                    git.open_path = absolute.clone();
+                    git.group = group;
+                    git.old_label = diff.old_label;
+                    git.new_label = diff.new_label;
+                    git.review = FileReview {
+                        path: absolute,
+                        disk_text: diff.new_text,
+                        line_ending: LineEnding::Lf,
+                        hunks: diff.hunks,
+                    };
+                }
+                self.clamp_active_hunk_selection();
+                self.sync_diff_scroll_to_selected_hunk();
+            }
+            Err(error) => {
+                self.diff_view = None;
+                match error {
+                    kurode_review::ScmError::NonText { .. } => {
+                        let message = "Binary or non-UTF-8 file cannot be shown as a text diff";
+                        self.push_output(LogLevel::Warn, "Git", message);
+                        self.set_toast(ToastLevel::Warn, message, Duration::from_secs(3));
+                    }
+                    error => {
+                        let message = format!("Git diff failed: {error}");
+                        self.push_output(LogLevel::Error, "Git", message.clone());
+                        self.set_toast(ToastLevel::Error, message, Duration::from_secs(4));
+                    }
+                }
+            }
+        }
+    }
+
+    fn scm_focus_commit_input(&mut self) {
+        self.ui
+            .layout_state
+            .set_sidebar_view(SidebarView::SourceControl);
+        self.set_focus(Focus::Explorer);
+        self.scm_commit_focused = true;
+    }
+
+    fn scm_commit(&mut self) {
+        if self.scm_error.is_some() {
+            self.set_toast(
+                ToastLevel::Warn,
+                "Source control error — press r to refresh",
+                Duration::from_secs(3),
+            );
+            return;
+        }
+        let message = self.scm_commit_message.trim().to_owned();
+        if message.is_empty() {
+            self.set_toast(
+                ToastLevel::Warn,
+                "Commit message is empty",
+                Duration::from_secs(2),
+            );
+            return;
+        }
+        let Some(repo) = self.scm.as_ref() else {
+            self.set_toast(
+                ToastLevel::Warn,
+                "No Git repository in workspace",
+                Duration::from_secs(3),
+            );
+            return;
+        };
+        match repo.commit(&message) {
+            Ok(commit) => {
+                self.scm_commit_message.clear();
+                self.scm_commit_focused = false;
+                self.scm_selected = 0;
+                let short: String = commit.oid.chars().take(7).collect();
+                self.push_output(
+                    LogLevel::Info,
+                    "Git",
+                    format!("Committed {short} {}", commit.summary),
+                );
+                self.set_toast(
+                    ToastLevel::Info,
+                    format!("Committed: {}", commit.summary),
+                    Duration::from_secs(3),
+                );
+                self.refresh_scm_status();
+                self.schedule_git_refresh();
+            }
+            Err(error) => {
+                let message = format!("Commit failed: {error}");
+                self.push_output(LogLevel::Error, "Git", message.clone());
+                self.set_toast(ToastLevel::Error, message, Duration::from_secs(4));
+            }
+        }
+    }
+
+    fn scm_page_rows(&self) -> i32 {
+        let area_rows = self
+            .ui
+            .last_layout
+            .map(|layout| layout.sidebar_entries.height as usize)
+            .unwrap_or(10);
+        let list_rows = area_rows.saturating_sub(4).max(1);
+        let section_rows = self
+            .scm_status
+            .as_ref()
+            .map(|status| {
+                [
+                    status.conflicted.len(),
+                    status.staged.len(),
+                    status.unstaged.len(),
+                    status.untracked.len(),
+                ]
+                .into_iter()
+                .filter(|count| *count > 0)
+                .count()
+            })
+            .unwrap_or(0);
+        list_rows.saturating_sub(section_rows).max(1) as i32
+    }
+
+    fn handle_scm_key(&mut self, key: KeyEvent) {
+        let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+        let alt = key.modifiers.contains(KeyModifiers::ALT);
+        if self.scm_commit_focused {
+            match key.code {
+                KeyCode::Esc => self.scm_commit_focused = false,
+                KeyCode::Enter => self.scm_commit(),
+                KeyCode::Backspace => {
+                    self.scm_commit_message.pop();
+                }
+                KeyCode::Char('v') | KeyCode::Char('V') if ctrl && !alt => {
+                    if let Ok(text) = self.read_clipboard_text() {
+                        let clean = sanitize_single_line_paste(&text);
+                        self.scm_commit_message.push_str(&clean);
+                    }
+                }
+                KeyCode::Char(ch) if !ctrl && !alt && !ch.is_control() => {
+                    self.scm_commit_message.push(ch);
+                }
+                _ => {}
+            }
+            return;
+        }
+        if self.scm_error.is_some() {
+            if key.code == KeyCode::Char('r') && key.modifiers.is_empty() {
+                self.refresh_scm_status();
+            } else if key.code == KeyCode::Esc {
+                self.scm_commit_focused = false;
+            }
+            return;
+        }
+        let count = self
+            .scm_status
+            .as_ref()
+            .map(ScmStatus::change_count)
+            .unwrap_or(0);
+        let page = self.scm_page_rows();
+        match key.code {
+            KeyCode::Up if !ctrl && !alt => self.scm_move_selection(-1, count),
+            KeyCode::Down if !ctrl && !alt => self.scm_move_selection(1, count),
+            KeyCode::PageUp => self.scm_move_selection(-page, count),
+            KeyCode::PageDown => self.scm_move_selection(page, count),
+            KeyCode::Home => self.scm_move_selection(-100_000, count),
+            KeyCode::End => self.scm_move_selection(100_000, count),
+            KeyCode::Enter => {
+                if ctrl {
+                    self.scm_commit();
+                } else {
+                    self.open_scm_diff(self.scm_selected);
+                }
+            }
+            KeyCode::Char('o') if key.modifiers.is_empty() => {
+                self.scm_open_entry(self.scm_selected);
+            }
+            KeyCode::Char(' ') | KeyCode::Char('s') if key.modifiers.is_empty() => {
+                self.scm_toggle_stage_at(self.scm_selected);
+            }
+            KeyCode::Char('r') if key.modifiers.is_empty() => self.refresh_scm_status(),
+            KeyCode::Char('m') if key.modifiers.is_empty() => {
+                self.scm_commit_focused = true;
+            }
+            KeyCode::Esc => self.scm_commit_focused = false,
+            _ => {}
+        }
+    }
+
+    fn handle_commit_input_key(&mut self, key: KeyEvent) {
+        let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+        let alt = key.modifiers.contains(KeyModifiers::ALT);
+        if ctrl && !alt && matches!(key.code, KeyCode::Char('v') | KeyCode::Char('V')) {
+            self.handle_scm_key(key);
+            return;
+        }
+        if let Some(chord) = normalize_key_event(&key) {
+            if is_safe_layout_chord(&chord) {
+                let _ = self.handle_chord_action(&chord, &key);
+                return;
+            }
+            if key.modifiers.contains(KeyModifiers::CONTROL)
+                || key.modifiers.contains(KeyModifiers::ALT)
+                || key.modifiers.contains(KeyModifiers::SUPER)
+                || matches!(key.code, KeyCode::F(_))
+            {
+                return;
+            }
+        }
+        self.handle_scm_key(key);
+    }
+
     fn focus_bottom_panel_if_visible(&mut self) -> bool {
         if !self.problems_panel_visible() {
             return false;
         }
+        self.output_focused = false;
+        self.panel_terminal_focused = false;
         if self.ui.layout_state.bottom_panel_tab != BottomPanelTab::Problems {
             self.problems_focused = false;
             return true;
@@ -2404,9 +4122,7 @@ impl App {
         let showing_problems = self.ui.layout_state.bottom_panel_open
             && self.ui.layout_state.bottom_panel_tab == BottomPanelTab::Problems;
         if showing_problems {
-            self.ui.layout_state.set_bottom_panel_open(false);
-            self.problems_focused = false;
-            self.schedule_pty_resize();
+            self.close_bottom_panel();
             return;
         }
         self.ui.layout_state.set_bottom_panel_open(true);
@@ -2421,23 +4137,33 @@ impl App {
 
     fn toggle_bottom_panel_action(&mut self) {
         let open = self.ui.layout_state.toggle_bottom_panel();
-        self.schedule_pty_resize();
         if open {
+            if self.ui.layout_state.bottom_panel_tab == BottomPanelTab::Terminal {
+                self.ensure_panel_terminal();
+            }
             if !self.focus_bottom_panel_if_visible() {
                 self.bottom_panel_unavailable_toast();
             }
         } else {
             self.problems_focused = false;
+            self.output_focused = false;
+            self.panel_terminal_focused = false;
         }
+        self.schedule_pty_resize();
     }
 
     fn select_bottom_panel_tab(&mut self, tab: BottomPanelTab) {
         self.ui.layout_state.set_bottom_panel_tab(tab);
+        self.problems_focused = false;
+        self.output_focused = false;
+        self.panel_terminal_focused = false;
+        if tab == BottomPanelTab::Terminal {
+            self.ensure_panel_terminal();
+        }
         if self.ui.layout_state.bottom_panel_open && tab == BottomPanelTab::Problems {
             self.focus_bottom_panel_if_visible();
-        } else {
-            self.problems_focused = false;
         }
+        self.schedule_pty_resize();
     }
 
     fn open_problem(&mut self, index: usize) {
@@ -2677,9 +4403,15 @@ impl App {
                         Duration::from_secs(4),
                     );
                 }
-                let text = self.active_tab().map(|tab| tab.document.text());
-                if let Some(text) = text {
-                    self.lsp.document_opened(&path, &text);
+                let opened = self.active_tab().map(|tab| {
+                    (
+                        tab.document.text(),
+                        header_language_override_id(&path, tab.document.language()),
+                    )
+                });
+                if let Some((text, language_id)) = opened {
+                    self.lsp
+                        .document_opened_with_language_id(&path, &text, language_id);
                 }
                 self.dispatch_plugin_event(PluginEvent::Open);
             }
@@ -2706,6 +4438,9 @@ impl App {
             self.close_all_lsp_popups();
         }
         self.problems_focused = false;
+        self.output_focused = false;
+        self.panel_terminal_focused = false;
+        self.scm_commit_focused = false;
         self.focus = focus;
         let state = &mut self.ui.layout_state;
         let before = state.clone();
@@ -2822,7 +4557,9 @@ impl App {
             self.pending_resize_at = None;
             return;
         }
-        if self.current_layout().terminal_size().is_some() {
+        if self.current_layout().terminal_size().is_some()
+            || self.bottom_panel_terminal_size().is_some()
+        {
             self.pending_resize_at = Some(Instant::now() + PTY_RESIZE_DEBOUNCE);
         } else {
             self.pending_resize_at = None;
@@ -2831,17 +4568,26 @@ impl App {
 
     pub fn flush_pending_resize(&mut self) {
         self.pending_resize_at = None;
-        let Some((cols, rows)) = self.current_layout().terminal_size() else {
-            return;
-        };
-        let ids: Vec<SessionId> = self
-            .terminals
-            .sessions()
-            .iter()
-            .filter(|session| !session.is_exited())
-            .map(|session| session.id())
-            .collect();
-        for id in ids {
+        let layout = self.current_layout();
+        let panel_terminal = self.panel_terminal;
+        if let Some((cols, rows)) = layout.terminal_size() {
+            let ids: Vec<SessionId> = self
+                .terminals
+                .sessions()
+                .iter()
+                .filter(|session| !session.is_exited() && Some(session.id()) != panel_terminal)
+                .map(|session| session.id())
+                .collect();
+            for id in ids {
+                let _ = self.terminals.resize(id, cols, rows);
+            }
+        }
+        if let Some(id) = panel_terminal
+            && !self.terminals.is_exited(id)
+            && let Some((cols, rows)) = layout
+                .bottom_panel
+                .map(|panel| (panel.width.max(1), panel.height.saturating_sub(2).max(1)))
+        {
             let _ = self.terminals.resize(id, cols, rows);
         }
     }
@@ -3137,6 +4883,25 @@ impl App {
         {
             self.problems_focused = false;
         }
+        if self.output_focused
+            && (layout.bottom_panel.is_none()
+                || self.ui.layout_state.bottom_panel_tab != BottomPanelTab::Output)
+        {
+            self.output_focused = false;
+        }
+        if self.panel_terminal_focused
+            && (layout.bottom_panel.is_none()
+                || self.ui.layout_state.bottom_panel_tab != BottomPanelTab::Terminal)
+        {
+            self.panel_terminal_focused = false;
+        }
+        if layout.bottom_panel.is_some()
+            && self.ui.layout_state.bottom_panel_tab == BottomPanelTab::Terminal
+            && self.panel_terminal.is_none()
+            && !self.panel_terminal_spawn_failed
+        {
+            self.ensure_panel_terminal();
+        }
         let group = self.active_group_index();
         let primary_syntax = self.prepare_group_syntax(&layout, 0);
         let secondary_syntax = if layout.secondary_editor.is_some() {
@@ -3188,6 +4953,7 @@ impl App {
                 },
             });
 
+        let has_scm_repo = self.scm.is_some() || self.scm_error.is_some();
         let App {
             config,
             workspace_name,
@@ -3223,6 +4989,16 @@ impl App {
             code_actions,
             problems_selected,
             problems_focused,
+            output_log,
+            output_scroll,
+            output_focused,
+            panel_terminal,
+            panel_terminal_focused,
+            scm_status,
+            scm_error,
+            scm_selected,
+            scm_commit_message,
+            scm_commit_focused,
             pending_terminal_output,
             ..
         } = self;
@@ -3287,23 +5063,30 @@ impl App {
             file_name: conflict_file_name.as_deref().unwrap_or("file"),
             incoming_hunks: conflict.incoming.hunks.len(),
         });
-        let diff_file_name = diff_view
-            .as_ref()
-            .and_then(|diff| review.file_review(&diff.path))
-            .map(|review_file| {
-                review_file
-                    .path
-                    .file_name()
-                    .map(|name| name.to_string_lossy().into_owned())
-                    .unwrap_or_default()
-            });
-        let diff_file_review = diff_view
-            .as_ref()
-            .and_then(|diff| review.file_review(&diff.path));
+        let diff_file_review = match diff_view.as_ref() {
+            Some(diff) if diff.git.is_some() => diff.git.as_ref().map(|git| &git.review),
+            Some(diff) => review.file_review(&diff.path),
+            None => None,
+        };
+        let diff_file_name = diff_file_review.map(|review_file| {
+            review_file
+                .path
+                .file_name()
+                .map(|name| name.to_string_lossy().into_owned())
+                .unwrap_or_default()
+        });
         let diff_selected = diff_view
             .as_ref()
             .and_then(|diff| hunk_selection.get(&diff.path).copied())
             .unwrap_or(0);
+        let diff_kind = diff_view
+            .as_ref()
+            .and_then(|diff| diff.git.as_ref())
+            .map(|git| DiffPaneKind::Git {
+                old_label: git.old_label,
+                new_label: git.new_label,
+            })
+            .unwrap_or(DiffPaneKind::Review);
         let diff_pane = match (
             diff_view.as_ref(),
             diff_file_review,
@@ -3318,6 +5101,7 @@ impl App {
                     selected_hunk: diff_selected,
                     layout: diff.layout,
                     scroll: diff.scroll,
+                    kind: diff_kind,
                 })
             }
             _ => None,
@@ -3367,6 +5151,9 @@ impl App {
             title: match palette.mode {
                 PaletteMode::Commands => "Command Palette",
                 PaletteMode::Files => "Quick Open",
+                PaletteMode::DocumentSymbols => "Document Symbols",
+                PaletteMode::WorkspaceSymbols => "Workspace Symbols",
+                PaletteMode::References => "References",
             },
             query: &palette.query,
             items: &palette_items,
@@ -3374,6 +5161,9 @@ impl App {
             footer: match palette.mode {
                 PaletteMode::Commands => "↑↓ Select  Enter Run  Esc Cancel",
                 PaletteMode::Files => "↑↓ Select  Enter Open  Esc Cancel  (:line jumps)",
+                PaletteMode::DocumentSymbols
+                | PaletteMode::WorkspaceSymbols
+                | PaletteMode::References => "↑↓ Select  Enter Go  Esc Cancel",
             },
             status: palette.status.as_deref(),
         });
@@ -3582,6 +5372,33 @@ impl App {
             bottom_panel_open: ui.layout_state.bottom_panel_open,
             split_active: ui.layout_state.editor_split_axis.is_some(),
         };
+        let output_lines: Vec<OutputLineView<'_>> = output_log
+            .iter()
+            .map(|entry| OutputLineView {
+                level: match entry.level {
+                    LogLevel::Info => UiOutputLevel::Info,
+                    LogLevel::Warn => UiOutputLevel::Warn,
+                    LogLevel::Error => UiOutputLevel::Error,
+                },
+                source: entry.source,
+                message: entry.message.as_str(),
+            })
+            .collect();
+        let output_view = OutputView {
+            lines: &output_lines,
+            scroll: *output_scroll,
+            focused: *output_focused,
+        };
+        let panel_terminal_id = *panel_terminal;
+        let panel_terminal_is_focused = *panel_terminal_focused;
+        let scm_view = Some(ScmPanelView {
+            repo_available: has_scm_repo,
+            status: scm_status.as_ref(),
+            error: scm_error.as_deref(),
+            selected: *scm_selected,
+            commit_message: scm_commit_message.as_str(),
+            commit_focused: *scm_commit_focused,
+        });
         let view = View {
             focus: *focus,
             config,
@@ -3606,6 +5423,11 @@ impl App {
             toast: toast_view,
             top_bar,
             bottom_panel_tab: ui.layout_state.bottom_panel_tab,
+            output: output_view,
+            panel_terminal: panel_terminal_id,
+            panel_terminal_focused: panel_terminal_is_focused,
+            sidebar_view: ui.layout_state.sidebar_view,
+            scm: scm_view,
         };
         terminal.draw(|frame| {
             ui.draw(frame, &view);
@@ -3734,6 +5556,14 @@ impl App {
     }
 
     fn open_find(&mut self, replace_mode: bool) {
+        if self.git_diff_active() {
+            self.set_toast(
+                ToastLevel::Info,
+                "Close the Git diff before searching",
+                Duration::from_secs(2),
+            );
+            return;
+        }
         if self.active_tab().is_none() {
             self.set_toast(
                 ToastLevel::Warn,
@@ -3920,7 +5750,9 @@ impl App {
                 KeyCode::Char('c') | KeyCode::Char('C') => self.toggle_find_case(),
                 KeyCode::Char('x') | KeyCode::Char('X') => self.toggle_find_regex(),
                 _ => {
-                    if let Some(chord) = normalize_key_event(&key) {
+                    if let Some(chord) = normalize_key_event(&key)
+                        && find_mode_allows_chord(&chord)
+                    {
                         self.handle_chord_action(&chord, &key);
                     }
                 }
@@ -3956,7 +5788,9 @@ impl App {
                     }
                 }
                 _ => {
-                    if let Some(chord) = normalize_key_event(&key) {
+                    if let Some(chord) = normalize_key_event(&key)
+                        && find_mode_allows_chord(&chord)
+                    {
                         self.handle_chord_action(&chord, &key);
                     }
                 }
@@ -4184,6 +6018,7 @@ impl App {
     }
 
     fn open_command_palette(&mut self) {
+        self.cancel_palette_requests();
         self.top_menu = None;
         self.palette = Some(PaletteState {
             mode: PaletteMode::Commands,
@@ -4203,6 +6038,7 @@ impl App {
     }
 
     fn open_quick_open(&mut self) {
+        self.cancel_palette_requests();
         self.top_menu = None;
         if self.file_index.is_none() && !self.file_index_requested {
             self.request_file_index();
@@ -4215,6 +6051,38 @@ impl App {
             status: None,
         });
         self.refresh_palette_items();
+    }
+
+    fn location_palette_items(
+        candidates: &[LocationCandidate],
+        query: &str,
+    ) -> Vec<PaletteItemState> {
+        if candidates.is_empty() {
+            return Vec::new();
+        }
+        let search: Vec<&str> = candidates
+            .iter()
+            .map(|candidate| candidate.search_text.as_str())
+            .collect();
+        kurode_search::fuzzy_rank(query, &search, 500)
+            .into_iter()
+            .filter_map(|(index, matched)| {
+                let candidate = candidates.get(index)?;
+                let label_len = candidate.label.chars().count();
+                let match_indices = matched
+                    .indices
+                    .into_iter()
+                    .filter(|index| *index < label_len)
+                    .collect();
+                Some(PaletteItemState {
+                    label: candidate.label.clone(),
+                    hint: candidate.hint.clone(),
+                    icon: candidate.icon.clone(),
+                    match_indices,
+                    action: PaletteAction::OpenLocation(candidate.location.clone()),
+                })
+            })
+            .collect()
     }
 
     fn refresh_palette_items(&mut self) {
@@ -4279,12 +6147,63 @@ impl App {
                 }
                 None => (Vec::new(), Some("Scanning workspace files...".to_owned())),
             },
+            PaletteMode::DocumentSymbols => {
+                let items = Self::location_palette_items(&self.document_symbols, &query);
+                let loading = self
+                    .pending_lsp
+                    .values()
+                    .any(|request| matches!(request, PendingLspRequest::DocumentSymbol { .. }));
+                let status = if loading && self.document_symbols.is_empty() {
+                    Some("Loading document symbols...".to_owned())
+                } else if self.document_symbols.is_empty() {
+                    Some("No symbols in this file".to_owned())
+                } else {
+                    None
+                };
+                (items, status)
+            }
+            PaletteMode::WorkspaceSymbols => {
+                let items =
+                    Self::location_palette_items(&self.workspace_symbols_candidates, &query);
+                let status = if self.workspace_symbols_unavailable {
+                    Some("No LSP server available".to_owned())
+                } else if !self.workspace_symbols_completed {
+                    if self.workspace_symbols_candidates.is_empty() {
+                        Some("Searching workspace symbols...".to_owned())
+                    } else {
+                        Some("Showing partial results...".to_owned())
+                    }
+                } else if self.workspace_symbols_candidates.is_empty() {
+                    if self.workspace_symbols_errors > 0 {
+                        Some("Workspace symbol search failed".to_owned())
+                    } else {
+                        Some("No workspace symbols found".to_owned())
+                    }
+                } else if self.workspace_symbols_errors > 0 {
+                    Some("Some LSP servers failed; showing partial results".to_owned())
+                } else {
+                    None
+                };
+                (items, status)
+            }
+            PaletteMode::References => {
+                let items = Self::location_palette_items(&self.references, &query);
+                let status = if self.references.is_empty() {
+                    Some("No references found".to_owned())
+                } else {
+                    None
+                };
+                (items, status)
+            }
         };
         if items.is_empty() && status.is_none() {
             status = Some(match mode {
                 PaletteMode::Commands => "No matching commands".to_owned(),
                 PaletteMode::Files if query.is_empty() => "No files in workspace".to_owned(),
                 PaletteMode::Files => "No matching files".to_owned(),
+                PaletteMode::DocumentSymbols => "No matching symbols".to_owned(),
+                PaletteMode::WorkspaceSymbols => "No matching symbols".to_owned(),
+                PaletteMode::References => "No matching references".to_owned(),
             });
         }
         if let Some(palette) = self.palette.as_mut() {
@@ -4312,6 +6231,7 @@ impl App {
         let Some(palette) = self.palette.take() else {
             return;
         };
+        self.cancel_palette_requests();
         let Some(item) = palette.items.get(palette.selected).cloned() else {
             return;
         };
@@ -4322,6 +6242,7 @@ impl App {
         match action {
             PaletteAction::Command(action) => self.handle_action(action),
             PaletteAction::PluginCommand(id) => self.run_plugin_command(&id),
+            PaletteAction::OpenLocation(location) => self.jump_to_definition(location),
             PaletteAction::OpenFile { path, line } => {
                 self.open_file(&path);
                 if self.active_path_matches_target(&path) {
@@ -4490,7 +6411,7 @@ impl App {
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
         let alt = key.modifiers.contains(KeyModifiers::ALT);
         match key.code {
-            KeyCode::Esc => self.palette = None,
+            KeyCode::Esc => self.close_palette(),
             KeyCode::Up => self.palette_move(-1),
             KeyCode::Down | KeyCode::Tab => self.palette_move(1),
             KeyCode::BackTab => self.palette_move(-1),
@@ -4503,7 +6424,7 @@ impl App {
                         palette.query.push_str(&clean);
                         palette.selected = 0;
                     }
-                    self.refresh_palette_items();
+                    self.palette_query_changed();
                 }
             }
             KeyCode::Enter => self.confirm_palette(),
@@ -4516,7 +6437,7 @@ impl App {
                     if let Some(palette) = self.palette.as_mut() {
                         palette.selected = 0;
                     }
-                    self.refresh_palette_items();
+                    self.palette_query_changed();
                 }
             }
             KeyCode::Char(ch)
@@ -4528,7 +6449,7 @@ impl App {
                     palette.query.push(ch);
                     palette.selected = 0;
                 }
-                self.refresh_palette_items();
+                self.palette_query_changed();
             }
             _ => {}
         }
@@ -4546,7 +6467,7 @@ impl App {
                         }
                         self.confirm_palette();
                     }
-                    Some(HitTarget::OverlayBackdrop) => self.palette = None,
+                    Some(HitTarget::OverlayBackdrop) => self.close_palette(),
                     _ => {}
                 }
             }
@@ -4938,15 +6859,27 @@ impl App {
     }
 
     fn clamp_active_hunk_selection(&mut self) {
-        let path = self
-            .diff_view
-            .as_ref()
-            .map(|diff| diff.path.clone())
-            .or_else(|| {
-                self.active_tab()
-                    .and_then(|tab| tab.document.path().map(PathBuf::from))
-            });
-        let Some(path) = path else {
+        if let Some(diff) = self.diff_view.as_ref() {
+            let count = if let Some(git) = &diff.git {
+                git.review.hunks.len()
+            } else {
+                self.review
+                    .hunks(&diff.path)
+                    .map(<[Hunk]>::len)
+                    .unwrap_or(0)
+            };
+            let key = diff.path.clone();
+            let max = count.saturating_sub(1);
+            let selected = self.hunk_selection.get(&key).copied().unwrap_or(0);
+            if selected > max {
+                self.hunk_selection.insert(key, max);
+            }
+            return;
+        }
+        let Some(path) = self
+            .active_tab()
+            .and_then(|tab| tab.document.path().map(PathBuf::from))
+        else {
             return;
         };
         let count = self.review.hunks(&path).map(<[Hunk]>::len).unwrap_or(0);
@@ -5129,6 +7062,9 @@ impl App {
                 for review in refreshed {
                     self.apply_external_review(review);
                 }
+                for error in errors.iter().take(20) {
+                    self.push_output(LogLevel::Warn, "Review", error.to_string());
+                }
                 if let Some(first) = errors.first() {
                     let extra = if errors.len() > 1 {
                         format!(" (+{} more)", errors.len() - 1)
@@ -5143,6 +7079,7 @@ impl App {
                 }
                 self.schedule_tree_refresh();
                 self.schedule_git_refresh();
+                self.schedule_scm_refresh();
                 self.file_index = None;
                 self.file_index_requested = false;
                 if self
@@ -5161,6 +7098,7 @@ impl App {
                     self.git_refresh_again = false;
                     self.schedule_git_refresh();
                 }
+                self.schedule_scm_refresh();
             }
             ReviewEvent::TreeRefreshed(tree) => {
                 self.tree_refresh_pending = false;
@@ -5249,6 +7187,7 @@ impl App {
         let line_ending = incoming.line_ending;
         let mut conflict = false;
         let mut reloaded = false;
+        let mut language_changed = false;
         for (group, indices) in [(0usize, primary_indices), (1, secondary_indices)] {
             for index in indices {
                 let tabs = if group == 0 {
@@ -5267,8 +7206,12 @@ impl App {
                     conflict = true;
                     continue;
                 }
+                let old_language = tab.document.language();
                 tab.document
                     .replace_normalized_clean(&disk_text, line_ending);
+                if tab.document.language() != old_language {
+                    language_changed = true;
+                }
                 tab.invalidate_syntax();
                 reloaded = true;
             }
@@ -5285,7 +7228,11 @@ impl App {
             self.pending_conflicts.remove(&key);
             if reloaded {
                 self.reveal_cursor = true;
-                self.sync_lsp_changed(&incoming.path, &disk_text);
+                if language_changed {
+                    self.reopen_lsp_document_language(&incoming.path);
+                } else {
+                    self.sync_lsp_changed(&incoming.path, &disk_text);
+                }
             }
         }
     }
@@ -5408,6 +7355,9 @@ impl App {
     }
 
     fn accept_selected_hunk(&mut self) {
+        if self.git_diff_action_guard() {
+            return;
+        }
         if self.review.mode() != ReviewMode::Interactive {
             self.notify_planned("Switch to Interactive review (Alt+R) to accept hunks");
             return;
@@ -5451,6 +7401,9 @@ impl App {
     }
 
     fn reject_selected_hunk(&mut self) {
+        if self.git_diff_action_guard() {
+            return;
+        }
         if self.conflict_for_target().is_some() {
             self.set_toast(
                 ToastLevel::Warn,
@@ -5503,6 +7456,9 @@ impl App {
     }
 
     fn accept_all_hunks(&mut self) {
+        if self.git_diff_action_guard() {
+            return;
+        }
         if self.review.mode() != ReviewMode::Interactive {
             self.notify_planned("Switch to Interactive review (Alt+R) to accept changes");
             return;
@@ -5538,6 +7494,9 @@ impl App {
     }
 
     fn reject_all_hunks(&mut self) {
+        if self.git_diff_action_guard() {
+            return;
+        }
         if self.conflict_for_target().is_some() {
             self.set_toast(
                 ToastLevel::Warn,
@@ -5584,6 +7543,7 @@ impl App {
     fn apply_rejected_disk_result(&mut self, updated: &FileReview) {
         let key = self.review.key(&updated.path);
         self.pending_conflicts.remove(&key);
+        let mut language_changed = false;
         for tabs in [&mut self.tabs, &mut self.secondary_tabs] {
             for tab in tabs.iter_mut() {
                 if tab
@@ -5591,17 +7551,43 @@ impl App {
                     .path()
                     .is_some_and(|path| paths_match(path, &updated.path))
                 {
+                    let old_language = tab.document.language();
                     tab.document
                         .replace_normalized_clean(&updated.disk_text, updated.line_ending);
+                    if tab.document.language() != old_language {
+                        language_changed = true;
+                    }
                     tab.invalidate_syntax();
                 }
             }
         }
-        self.sync_lsp_changed(&updated.path, &updated.disk_text);
+        if language_changed {
+            self.reopen_lsp_document_language(&updated.path);
+        } else {
+            self.sync_lsp_changed(&updated.path, &updated.disk_text);
+        }
         self.reveal_cursor = true;
     }
 
     fn navigate_hunk(&mut self, delta: i32) {
+        if let Some(diff) = self.diff_view.clone() {
+            let count = if let Some(git) = &diff.git {
+                git.review.hunks.len()
+            } else {
+                self.review
+                    .hunks(&diff.path)
+                    .map(<[Hunk]>::len)
+                    .unwrap_or(0)
+            };
+            if count == 0 {
+                return;
+            }
+            let current = self.hunk_selection.get(&diff.path).copied().unwrap_or(0) as i32;
+            let next = (current + delta).rem_euclid(count as i32) as usize;
+            self.hunk_selection.insert(diff.path.clone(), next);
+            self.sync_diff_scroll_to_selected_hunk();
+            return;
+        }
         let Some(path) = self.review_target_path() else {
             return;
         };
@@ -5664,11 +7650,19 @@ impl App {
     }
 
     fn diff_max_scroll(&self, path: &Path, layout: DiffLayout) -> usize {
-        let Some(hunks) = self.review.hunks(path) else {
-            return 0;
-        };
-        let (total_rows, _) = diff_view_row_layout(hunks, layout);
-        total_rows.saturating_sub(self.diff_body_height())
+        let rows = self
+            .diff_view
+            .as_ref()
+            .filter(|diff| diff.path == path)
+            .and_then(|diff| diff.git.as_ref())
+            .map(|git| diff_view_row_layout(&git.review.hunks, layout))
+            .or_else(|| {
+                self.review
+                    .hunks(path)
+                    .map(|hunks| diff_view_row_layout(hunks, layout))
+            });
+        rows.map(|(total_rows, _)| total_rows.saturating_sub(self.diff_body_height()))
+            .unwrap_or(0)
     }
 
     fn sync_diff_scroll_to_selected_hunk(&mut self) {
@@ -5678,11 +7672,15 @@ impl App {
         let path = diff.path.clone();
         let layout = diff.layout;
         let selected = self.selected_hunk_index(&path);
-        let target = self
-            .review
-            .hunks(&path)
-            .map(|hunks| {
-                let (total_rows, starts) = diff_view_row_layout(hunks, layout);
+        let computed = if let Some(git) = diff.git.as_ref() {
+            Some(diff_view_row_layout(&git.review.hunks, layout))
+        } else {
+            self.review
+                .hunks(&path)
+                .map(|hunks| diff_view_row_layout(hunks, layout))
+        };
+        let target = computed
+            .map(|(total_rows, starts)| {
                 let idx = selected.min(starts.len().saturating_sub(1));
                 let start = starts.get(idx).copied().unwrap_or(0);
                 let max_scroll = total_rows.saturating_sub(self.diff_body_height());
@@ -5715,6 +7713,14 @@ impl App {
     }
 
     fn open_diff_view(&mut self) {
+        if self.git_diff_active() {
+            self.set_toast(
+                ToastLevel::Info,
+                "Git diff is already open — close it before opening the review diff",
+                Duration::from_secs(2),
+            );
+            return;
+        }
         let Some(path) = self.active_document_path() else {
             self.set_toast(
                 ToastLevel::Warn,
@@ -5743,6 +7749,7 @@ impl App {
             relative,
             layout,
             scroll: 0,
+            git: None,
         });
         self.sync_diff_scroll_to_selected_hunk();
         self.reveal_cursor = true;
@@ -5761,6 +7768,9 @@ impl App {
     }
 
     fn reset_baseline_to_head(&mut self) {
+        if self.git_diff_action_guard() {
+            return;
+        }
         let Some(path) = self.review_target_path() else {
             return;
         };
@@ -5790,6 +7800,7 @@ impl App {
         let key = self.review.key(&conflict.path);
         self.pending_conflicts.remove(&key);
         let mut reloaded_name = None;
+        let mut language_changed = false;
         for tabs in [&mut self.tabs, &mut self.secondary_tabs] {
             for tab in tabs.iter_mut() {
                 if tab
@@ -5797,10 +7808,14 @@ impl App {
                     .path()
                     .is_some_and(|path| paths_match(path, &conflict.path))
                 {
+                    let old_language = tab.document.language();
                     tab.document.replace_normalized_clean(
                         &conflict.incoming.disk_text,
                         conflict.incoming.line_ending,
                     );
+                    if tab.document.language() != old_language {
+                        language_changed = true;
+                    }
                     tab.invalidate_syntax();
                     reloaded_name = Some(tab.document.file_name());
                 }
@@ -5808,7 +7823,11 @@ impl App {
         }
         if let Some(name) = reloaded_name {
             self.reveal_cursor = true;
-            self.sync_lsp_changed(&conflict.path, &conflict.incoming.disk_text);
+            if language_changed {
+                self.reopen_lsp_document_language(&conflict.path);
+            } else {
+                self.sync_lsp_changed(&conflict.path, &conflict.incoming.disk_text);
+            }
             self.set_toast(
                 ToastLevel::Info,
                 format!("Reloaded {name}"),
@@ -5847,6 +7866,7 @@ impl App {
             relative,
             layout,
             scroll: 0,
+            git: None,
         });
         self.sync_diff_scroll_to_selected_hunk();
         self.reveal_cursor = true;
@@ -5930,7 +7950,18 @@ impl App {
                     );
                 }
             }
-            TerminalEvent::Exited { .. } => {
+            TerminalEvent::Exited { id, code } => {
+                if self.panel_terminal == Some(id) {
+                    self.panel_terminal_focused = false;
+                    let detail = code
+                        .map(|code| format!(" (code {code})"))
+                        .unwrap_or_default();
+                    self.push_output(
+                        LogLevel::Info,
+                        "Terminal",
+                        format!("Terminal process exited{detail}"),
+                    );
+                }
                 self.poll_terminal_activity();
             }
         }
@@ -5961,6 +7992,13 @@ impl App {
         }
         if self.global_search.is_some() {
             self.handle_global_search_key(key);
+            return;
+        }
+        if self.git_diff_active() && self.find.is_some() {
+            self.close_find();
+        }
+        if self.scm_commit_focused {
+            self.handle_commit_input_key(key);
             return;
         }
         if self.focus == Focus::Editor {
@@ -6015,13 +8053,94 @@ impl App {
         if self.problems_focused {
             self.problems_focused = false;
         }
+        if self.output_focused && self.panel_visible_for(BottomPanelTab::Output) {
+            if key.modifiers == KeyModifiers::CONTROL
+                && matches!(key.code, KeyCode::Char('k') | KeyCode::Char('K'))
+            {
+                self.output_log.clear();
+                self.output_scroll = 0;
+                return;
+            }
+            if let Some(chord) = normalize_key_event(&key)
+                && is_safe_layout_chord(&chord)
+                && self.handle_chord_action(&chord, &key)
+            {
+                return;
+            }
+            self.handle_output_key(key);
+            return;
+        }
+        if self.output_focused {
+            self.output_focused = false;
+        }
+        if self.panel_terminal_focused && self.panel_visible_for(BottomPanelTab::Terminal) {
+            if let Some(chord) = normalize_key_event(&key)
+                && (self.escape_hatches.contains(&chord)
+                    || matches!(
+                        chord.as_str(),
+                        "Ctrl+J" | "Alt+1" | "Alt+2" | "Alt+3" | "Ctrl+Q"
+                    ))
+            {
+                if !self.handle_chord_action(&chord, &key) && self.escape_hatches.contains(&chord) {
+                    self.notify_planned(&format!(
+                        "Escape hatch '{chord}' is not bound to a command yet"
+                    ));
+                }
+                return;
+            }
+            self.handle_panel_terminal_key(key);
+            return;
+        }
+        if self.panel_terminal_focused {
+            self.panel_terminal_focused = false;
+        }
         if self.focus == Focus::AiDock {
             self.handle_terminal_key(key);
             return;
         }
         if self.diff_view.is_some() {
-            if key.code == KeyCode::Esc {
+            if key.code == KeyCode::Esc && key.modifiers.is_empty() {
                 self.handle_action(Action::ReviewCloseDiff);
+                return;
+            }
+            if self.git_diff_active() {
+                if self.find.is_some() {
+                    self.close_find();
+                }
+                if let Some(chord) = normalize_key_event(&key) {
+                    if git_diff_chord_allowed(&chord) && self.handle_chord_action(&chord, &key) {
+                        return;
+                    }
+                    if key.modifiers.contains(KeyModifiers::CONTROL)
+                        || key.modifiers.contains(KeyModifiers::ALT)
+                        || key.modifiers.contains(KeyModifiers::SUPER)
+                        || matches!(key.code, KeyCode::F(_))
+                    {
+                        return;
+                    }
+                }
+                if self.focus == Focus::Explorer {
+                    self.handle_explorer_key(key);
+                } else if key.modifiers.is_empty() {
+                    if key.code == KeyCode::Char('o') {
+                        self.open_git_diff_file();
+                        return;
+                    }
+                    if self.focus == Focus::Editor && key.code == KeyCode::Char('s') {
+                        self.toggle_git_diff_stage();
+                        return;
+                    }
+                    let page = self.diff_body_height().saturating_sub(1).max(1) as i32;
+                    match key.code {
+                        KeyCode::Up | KeyCode::Char('k') => self.scroll_diff_view(-1),
+                        KeyCode::Down | KeyCode::Char('j') => self.scroll_diff_view(1),
+                        KeyCode::PageUp => self.scroll_diff_view(-page),
+                        KeyCode::PageDown => self.scroll_diff_view(page),
+                        KeyCode::Home => self.scroll_diff_view_to(0),
+                        KeyCode::End => self.scroll_diff_view_to(usize::MAX),
+                        _ => {}
+                    }
+                }
                 return;
             }
             if let Some(chord) = normalize_key_event(&key)
@@ -6247,6 +8366,11 @@ impl App {
             "Alt+V" => self.handle_action(Action::ReviewToggleDiffStyle),
             "Alt+Shift+R" => self.handle_action(Action::ReviewResetBaseline),
             "F12" => self.handle_action(Action::GoToDefinition),
+            "Ctrl+F12" => self.handle_action(Action::GoToDeclaration),
+            "Shift+F12" => self.handle_action(Action::FindReferences),
+            "Ctrl+Shift+O" => self.handle_action(Action::ShowDocumentSymbols),
+            "Ctrl+T" => self.handle_action(Action::OpenWorkspaceSymbols),
+            "Ctrl+Shift+I" => self.handle_action(Action::FormatDocument),
             "Alt+E" => self.handle_action(Action::ToggleProblems),
             "Alt+-" => self.handle_action(Action::NavigateBack),
             "Alt+=" | "Alt+Shift+=" => self.handle_action(Action::NavigateForward),
@@ -6265,6 +8389,10 @@ impl App {
     }
 
     fn handle_explorer_key(&mut self, key: KeyEvent) {
+        if self.ui.layout_state.sidebar_view == SidebarView::SourceControl {
+            self.handle_scm_key(key);
+            return;
+        }
         let page = self
             .ui
             .last_layout
@@ -6530,7 +8658,7 @@ impl App {
                 palette.query.push_str(&clean);
                 palette.selected = 0;
             }
-            self.refresh_palette_items();
+            self.palette_query_changed();
             return;
         }
         if self.global_search.is_some() {
@@ -6539,6 +8667,24 @@ impl App {
                 state.query.push_str(&clean);
             }
             self.restart_global_search();
+            return;
+        }
+        if self.git_diff_active() && self.find.is_some() {
+            self.close_find();
+        }
+        if self.scm_commit_focused {
+            let clean = sanitize_single_line_paste(&text);
+            self.scm_commit_message.push_str(&clean);
+            return;
+        }
+        if self.panel_terminal_focused && self.panel_visible_for(BottomPanelTab::Terminal) {
+            if let Some(id) = self.panel_terminal {
+                let _ = self.terminals.scroll_to_bottom(id);
+                let _ = self.terminals.paste(id, &text);
+            }
+            return;
+        }
+        if self.output_focused && self.panel_visible_for(BottomPanelTab::Output) {
             return;
         }
         if self.problems_focused && self.problems_panel_visible() {
@@ -6597,6 +8743,9 @@ impl App {
     // ------------------------------------------------------------------
 
     pub fn handle_action(&mut self, action: Action) {
+        if self.git_diff_active() && git_diff_blocks_action(&action) {
+            return;
+        }
         self.close_hover();
         if !matches!(action, Action::InsertText(_) | Action::TriggerSignatureHelp) {
             self.close_completion();
@@ -6635,8 +8784,11 @@ impl App {
             Action::ToggleSidebar => {
                 let was_explorer = self.focus == Focus::Explorer;
                 self.ui.layout_state.toggle_sidebar();
-                if self.ui.layout_state.sidebar_collapsed && was_explorer {
-                    self.set_focus(Focus::Editor);
+                if self.ui.layout_state.sidebar_collapsed {
+                    self.scm_commit_focused = false;
+                    if was_explorer {
+                        self.set_focus(Focus::Editor);
+                    }
                 }
                 self.schedule_pty_resize();
             }
@@ -6905,6 +9057,16 @@ impl App {
             Action::ToggleProblems => self.toggle_problems_action(),
             Action::ToggleBottomPanel => self.toggle_bottom_panel_action(),
             Action::GoToDefinition => self.request_definition_at(None),
+            Action::GoToDeclaration => self.request_navigation(NavigationKind::Declaration),
+            Action::GoToImplementation => self.request_navigation(NavigationKind::Implementation),
+            Action::GoToTypeDefinition => {
+                self.request_navigation(NavigationKind::TypeDefinition);
+            }
+            Action::ShowDocumentSymbols => self.request_document_symbols(),
+            Action::OpenWorkspaceSymbols => self.open_workspace_symbols(),
+            Action::FindReferences => self.request_references(),
+            Action::FormatDocument => self.request_format_document(),
+            Action::FormatSelection => self.request_format_selection(),
             Action::ShowHover => self.request_hover_at_cursor(),
             Action::NavigateBack => self.navigate_through_history(true),
             Action::NavigateForward => self.navigate_through_history(false),
@@ -6998,15 +9160,14 @@ impl App {
                     self.schedule_git_refresh();
                 }
                 self.sync_peer_tabs_from_active();
+                self.schedule_scm_refresh();
                 self.set_toast(ToastLevel::Info, message, Duration::from_secs(2));
                 self.dispatch_plugin_event(PluginEvent::Save);
             }
             Err(error) => {
-                self.set_toast(
-                    ToastLevel::Error,
-                    format!("Save failed: {error}"),
-                    Duration::from_secs(5),
-                );
+                let message = format!("Save failed: {error}");
+                self.push_output(LogLevel::Error, "Editor", message.clone());
+                self.set_toast(ToastLevel::Error, message, Duration::from_secs(5));
             }
         }
     }
@@ -7521,16 +9682,64 @@ impl App {
             HitTarget::TopToggleBottomPanel => self.handle_action(Action::ToggleBottomPanel),
             HitTarget::TopSplitEditor => self.handle_action(Action::SplitEditorVertical),
             HitTarget::ActivityExplorer => {
-                let was_explorer = self.focus == Focus::Explorer;
-                self.ui.layout_state.toggle_sidebar();
-                if self.ui.layout_state.sidebar_collapsed {
-                    if was_explorer {
-                        self.set_focus(Focus::Editor);
-                    }
-                } else {
+                if self.ui.layout_state.sidebar_view != SidebarView::Explorer {
+                    self.ui.layout_state.set_sidebar_view(SidebarView::Explorer);
                     self.set_focus(Focus::Explorer);
+                } else {
+                    let was_explorer = self.focus == Focus::Explorer;
+                    self.ui.layout_state.toggle_sidebar();
+                    if self.ui.layout_state.sidebar_collapsed {
+                        self.scm_commit_focused = false;
+                        if was_explorer {
+                            self.set_focus(Focus::Editor);
+                        }
+                    } else {
+                        self.set_focus(Focus::Explorer);
+                    }
                 }
                 self.schedule_pty_resize();
+            }
+            HitTarget::ActivitySourceControl => {
+                if self.ui.layout_state.sidebar_view != SidebarView::SourceControl {
+                    self.ui
+                        .layout_state
+                        .set_sidebar_view(SidebarView::SourceControl);
+                    self.set_focus(Focus::Explorer);
+                    self.refresh_scm_status();
+                } else {
+                    let was_explorer = self.focus == Focus::Explorer;
+                    self.ui.layout_state.toggle_sidebar();
+                    if self.ui.layout_state.sidebar_collapsed {
+                        self.scm_commit_focused = false;
+                        if was_explorer {
+                            self.set_focus(Focus::Editor);
+                        }
+                    } else {
+                        self.set_focus(Focus::Explorer);
+                        self.refresh_scm_status();
+                    }
+                }
+                self.schedule_pty_resize();
+            }
+            HitTarget::ScmRefresh => self.refresh_scm_status(),
+            HitTarget::ScmCommitInput => self.scm_focus_commit_input(),
+            HitTarget::ScmCommitButton => {
+                self.set_focus(Focus::Explorer);
+                self.scm_commit();
+            }
+            HitTarget::ScmFile { index } => {
+                self.ui
+                    .layout_state
+                    .set_sidebar_view(SidebarView::SourceControl);
+                self.open_scm_diff(index);
+            }
+            HitTarget::ScmStageAction { index } => {
+                self.ui
+                    .layout_state
+                    .set_sidebar_view(SidebarView::SourceControl);
+                self.set_focus(Focus::Explorer);
+                self.scm_selected = index;
+                self.scm_toggle_stage_at(index);
             }
             HitTarget::ActivityTheme => {
                 self.handle_action(Action::OpenThemePicker);
@@ -7657,10 +9866,33 @@ impl App {
                 self.sync_diff_scroll_to_selected_hunk();
             }
             HitTarget::DiffClose => self.handle_action(Action::ReviewCloseDiff),
+            HitTarget::DiffOpenFile => self.open_git_diff_file(),
+            HitTarget::DiffToggleStage => self.toggle_git_diff_stage(),
             HitTarget::ConflictReload => self.handle_action(Action::ConflictReload),
             HitTarget::ConflictDiff => self.handle_action(Action::ConflictOpenDiff),
             HitTarget::ConflictKeepMine => self.handle_action(Action::ConflictKeepMine),
             HitTarget::BottomPanelTab { tab } => self.select_bottom_panel_tab(tab),
+            HitTarget::BottomPanelContent => {
+                self.set_focus(Focus::Editor);
+                self.close_find();
+                match self.ui.layout_state.bottom_panel_tab {
+                    BottomPanelTab::Output => {
+                        self.problems_focused = false;
+                        self.panel_terminal_focused = false;
+                        self.output_focused = true;
+                    }
+                    BottomPanelTab::Terminal => {
+                        if self.panel_terminal.is_none() {
+                            self.ensure_panel_terminal();
+                        }
+                        self.problems_focused = false;
+                        self.output_focused = false;
+                        self.panel_terminal_focused =
+                            self.panel_terminal.is_some() || self.panel_terminal_spawn_failed;
+                    }
+                    BottomPanelTab::Problems => {}
+                }
+            }
             HitTarget::ProblemsPanel => {
                 if self.ui.layout_state.bottom_panel_tab == BottomPanelTab::Problems {
                     self.set_focus(Focus::Editor);
@@ -7691,6 +9923,13 @@ impl App {
     fn handle_editor_content_click(&mut self, mouse: MouseEvent, group: usize) {
         self.terminal_selection = None;
         self.close_all_lsp_popups();
+        if self.diff_view.is_some() {
+            self.set_focus(Focus::Editor);
+            if self.find.is_some() {
+                self.find = None;
+            }
+            return;
+        }
         if group == 1
             && self
                 .secondary_tabs
@@ -7705,7 +9944,7 @@ impl App {
         if self.find.is_some() {
             self.find = None;
         }
-        if self.diff_view.is_some() || self.active_tab().is_none() {
+        if self.active_tab().is_none() {
             return;
         }
         if mouse.modifiers.contains(KeyModifiers::CONTROL) {
@@ -7958,16 +10197,50 @@ impl App {
         let scroll_up = mouse.kind == MouseEventKind::ScrollUp;
         let layout = self.ui.last_layout.unwrap_or_else(|| self.current_layout());
 
-        if let Some(problems_rect) = layout.bottom_panel
-            && rect_contains(problems_rect, mouse.column, mouse.row)
+        if layout
+            .sidebar
+            .is_some_and(|rect| rect_contains(rect, mouse.column, mouse.row))
+            && self.ui.layout_state.sidebar_view == SidebarView::SourceControl
         {
-            if self.ui.layout_state.bottom_panel_tab == BottomPanelTab::Problems
-                && !self.problem_items.is_empty()
-            {
-                let len = self.problem_items.len();
-                let delta = if scroll_up { -1 } else { 1 };
-                self.problems_selected =
-                    (self.problems_selected as i32 + delta).clamp(0, (len - 1) as i32) as usize;
+            let count = self
+                .scm_status
+                .as_ref()
+                .map(ScmStatus::change_count)
+                .unwrap_or(0);
+            let delta = if scroll_up { -1 } else { 1 };
+            self.scm_move_selection(delta, count);
+            return;
+        }
+
+        if let Some(panel_rect) = layout.bottom_panel
+            && rect_contains(panel_rect, mouse.column, mouse.row)
+        {
+            match self.ui.layout_state.bottom_panel_tab {
+                BottomPanelTab::Problems => {
+                    if !self.problem_items.is_empty() {
+                        let len = self.problem_items.len();
+                        let delta = if scroll_up { -1 } else { 1 };
+                        self.problems_selected = (self.problems_selected as i32 + delta)
+                            .clamp(0, (len - 1) as i32)
+                            as usize;
+                    }
+                }
+                BottomPanelTab::Output => {
+                    let total = self.output_log.len();
+                    let page = panel_rect.height.saturating_sub(2).max(1) as usize;
+                    let max_scroll = total.saturating_sub(page);
+                    if scroll_up {
+                        self.output_scroll = self.output_scroll.saturating_add(1).min(max_scroll);
+                    } else {
+                        self.output_scroll = self.output_scroll.saturating_sub(1);
+                    }
+                }
+                BottomPanelTab::Terminal => {
+                    if let Some(id) = self.panel_terminal {
+                        let lines = if scroll_up { 3 } else { -3 };
+                        let _ = self.terminals.scroll(id, lines);
+                    }
+                }
             }
             return;
         }
@@ -8748,6 +11021,46 @@ fn ranges_overlap(a: LspRange, b: LspRange) -> bool {
     !(position_lt(a.end, b.start) || position_lt(b.end, a.start))
 }
 
+fn validate_formatting_edits(buffer: &TextBuffer, edits: &[LspTextEdit]) -> bool {
+    let mut ranges: Vec<(Position, Position)> = Vec::with_capacity(edits.len());
+    for edit in edits {
+        let Some(start) = validate_lsp_edit_position(buffer, edit.range.start) else {
+            return false;
+        };
+        let Some(end) = validate_lsp_edit_position(buffer, edit.range.end) else {
+            return false;
+        };
+        if (start.line, start.col) > (end.line, end.col) {
+            return false;
+        }
+        ranges.push((start, end));
+    }
+    ranges.sort_by_key(|(start, end)| (start.line, start.col, end.line, end.col));
+    for pair in ranges.windows(2) {
+        let (prev_start, prev_end) = pair[0];
+        let (next_start, _) = pair[1];
+        if next_start == prev_start
+            || (next_start.line, next_start.col) < (prev_end.line, prev_end.col)
+        {
+            return false;
+        }
+    }
+    true
+}
+
+fn validate_lsp_edit_position(buffer: &TextBuffer, position: LspPosition) -> Option<Position> {
+    let line = position.line as usize;
+    if line >= buffer.len_lines() {
+        return None;
+    }
+    let line_text = buffer.line_text(line);
+    let char_col = utf16_col_to_char_col(&line_text, position.character);
+    if char_col_to_utf16_col(&line_text, char_col) != position.character {
+        return None;
+    }
+    Some(Position::new(line, char_col))
+}
+
 fn build_workspace_replacements(
     buffer: &TextBuffer,
     edits: &[LspTextEdit],
@@ -8765,6 +11078,103 @@ fn build_workspace_replacements(
         .collect();
     replacements.sort_by_key(|(start, end, _)| (start.line, start.col, end.line, end.col));
     replacements
+}
+
+const MAX_DOCUMENT_SYMBOL_DEPTH: usize = 24;
+const MAX_DOCUMENT_SYMBOL_ITEMS: usize = 2000;
+
+fn flatten_document_symbols(
+    symbols: &[DocumentSymbol],
+    path: &Path,
+    depth: usize,
+    out: &mut Vec<LocationCandidate>,
+) {
+    if depth >= MAX_DOCUMENT_SYMBOL_DEPTH || out.len() >= MAX_DOCUMENT_SYMBOL_ITEMS {
+        return;
+    }
+    for symbol in symbols {
+        if out.len() >= MAX_DOCUMENT_SYMBOL_ITEMS {
+            break;
+        }
+        let indent = "  ".repeat(depth.min(12));
+        let label = format!("{indent}{}", symbol.name);
+        let kind_label = symbol_kind_label(symbol.kind);
+        let detail = symbol
+            .detail
+            .as_deref()
+            .filter(|detail| !detail.is_empty())
+            .map(|detail| format!(" · {detail}"))
+            .unwrap_or_default();
+        let hint = format!(
+            "{kind_label}{detail} · L{}",
+            symbol.selection_range.start.line + 1
+        );
+        let search_text = format!("{label} {kind_label}{detail}");
+        out.push(LocationCandidate {
+            label,
+            hint,
+            icon: symbol_kind_glyph(symbol.kind).to_owned(),
+            search_text,
+            location: LspLocation {
+                path: path.to_path_buf(),
+                range: symbol.selection_range,
+            },
+        });
+        if !symbol.children.is_empty() {
+            flatten_document_symbols(&symbol.children, path, depth + 1, out);
+        }
+    }
+}
+
+fn symbol_kind_glyph(kind: SymbolKind) -> &'static str {
+    match kind {
+        SymbolKind::Function | SymbolKind::Method | SymbolKind::Constructor => "ƒ",
+        SymbolKind::Class
+        | SymbolKind::Struct
+        | SymbolKind::Enum
+        | SymbolKind::Interface
+        | SymbolKind::TypeParameter => "◇",
+        SymbolKind::Module | SymbolKind::Namespace | SymbolKind::Package => "▦",
+        SymbolKind::Constant
+        | SymbolKind::Variable
+        | SymbolKind::Field
+        | SymbolKind::Property
+        | SymbolKind::EnumMember => "▪",
+        SymbolKind::File => "▤",
+        _ => "•",
+    }
+}
+
+fn symbol_kind_label(kind: SymbolKind) -> &'static str {
+    match kind {
+        SymbolKind::File => "file",
+        SymbolKind::Module => "module",
+        SymbolKind::Namespace => "namespace",
+        SymbolKind::Package => "package",
+        SymbolKind::Class => "class",
+        SymbolKind::Method => "method",
+        SymbolKind::Property => "property",
+        SymbolKind::Field => "field",
+        SymbolKind::Constructor => "ctor",
+        SymbolKind::Enum => "enum",
+        SymbolKind::Interface => "interface",
+        SymbolKind::Function => "fn",
+        SymbolKind::Variable => "var",
+        SymbolKind::Constant => "const",
+        SymbolKind::String => "string",
+        SymbolKind::Number => "number",
+        SymbolKind::Boolean => "bool",
+        SymbolKind::Array => "array",
+        SymbolKind::Object => "object",
+        SymbolKind::Key => "key",
+        SymbolKind::Null => "null",
+        SymbolKind::EnumMember => "variant",
+        SymbolKind::Struct => "struct",
+        SymbolKind::Event => "event",
+        SymbolKind::Operator => "op",
+        SymbolKind::TypeParameter => "type",
+        SymbolKind::Unknown => "symbol",
+    }
 }
 
 fn code_action_icon(kind: Option<&str>) -> &'static str {
@@ -8876,6 +11286,129 @@ fn flush_terminal_output_to(writer: &mut impl std::io::Write, sequences: &mut Ve
 
 fn paths_match(a: &Path, b: &Path) -> bool {
     kurode_review::normalize_path_key(a) == kurode_review::normalize_path_key(b)
+}
+
+fn header_language_override_id(path: &Path, language: Language) -> Option<&'static str> {
+    let is_header = path
+        .extension()
+        .and_then(|extension| extension.to_str())
+        .is_some_and(|extension| extension.eq_ignore_ascii_case("h"));
+    if !is_header {
+        return None;
+    }
+    match language {
+        Language::C => Some("c"),
+        Language::Cpp => Some("cpp"),
+        _ => None,
+    }
+}
+
+const SAFE_LAYOUT_CHORDS: &[&str] = &[
+    "Ctrl+Q",
+    "Ctrl+B",
+    "Ctrl+J",
+    "Ctrl+`",
+    "Ctrl+~",
+    "Ctrl+Shift+`",
+    "Ctrl+Shift+~",
+    "Ctrl+Shift+M",
+    "Ctrl+Shift+B",
+    "Alt+1",
+    "Alt+2",
+    "Alt+3",
+    "Alt+Left",
+    "Alt+Right",
+    "Alt+Up",
+    "Alt+Down",
+];
+
+fn is_safe_layout_chord(chord: &str) -> bool {
+    SAFE_LAYOUT_CHORDS.contains(&chord)
+}
+
+fn find_mode_allows_chord(chord: &str) -> bool {
+    is_safe_layout_chord(chord)
+        || matches!(
+            chord,
+            "F1" | "Ctrl+Shift+P"
+                | "Ctrl+P"
+                | "Alt+P"
+                | "Ctrl+Shift+F"
+                | "Alt+Shift+F"
+                | "Ctrl+S"
+                | "Ctrl+W"
+                | "Ctrl+Z"
+                | "Ctrl+Y"
+        )
+}
+
+fn git_diff_chord_allowed(chord: &str) -> bool {
+    is_safe_layout_chord(chord)
+        || matches!(
+            chord,
+            "Alt+["
+                | "Alt+]"
+                | "Alt+V"
+                | "Alt+Y"
+                | "Alt+N"
+                | "Alt+Shift+Y"
+                | "Alt+Shift+N"
+                | "Alt+D"
+                | "Alt+R"
+                | "Alt+Shift+R"
+        )
+}
+
+fn git_diff_blocks_action(action: &Action) -> bool {
+    matches!(
+        action,
+        Action::Save
+            | Action::Undo
+            | Action::Redo
+            | Action::SelectAll
+            | Action::TabNext
+            | Action::TabPrevious
+            | Action::TabSelect(..)
+            | Action::TabClose
+            | Action::InjectContext
+            | Action::CursorMove(..)
+            | Action::CursorWord(..)
+            | Action::CursorHome(..)
+            | Action::CursorEnd(..)
+            | Action::CursorDocumentStart(..)
+            | Action::CursorDocumentEnd(..)
+            | Action::CursorPage(..)
+            | Action::InsertText(_)
+            | Action::Newline
+            | Action::Backspace
+            | Action::Delete
+            | Action::Indent
+            | Action::Outdent
+            | Action::OpenFind
+            | Action::OpenReplace
+            | Action::FindNext
+            | Action::FindPrevious
+            | Action::FindClose
+            | Action::FindReplaceOne
+            | Action::FindReplaceAll
+            | Action::FindToggleCase
+            | Action::FindToggleRegex
+            | Action::GoToDefinition
+            | Action::GoToDeclaration
+            | Action::GoToImplementation
+            | Action::GoToTypeDefinition
+            | Action::ShowDocumentSymbols
+            | Action::OpenWorkspaceSymbols
+            | Action::FindReferences
+            | Action::FormatDocument
+            | Action::FormatSelection
+            | Action::ShowHover
+            | Action::RestartLsp
+            | Action::TriggerCompletion
+            | Action::TriggerSignatureHelp
+            | Action::RenameSymbol
+            | Action::ShowCodeActions
+    )
 }
 
 fn canonicalize_existing_or_parent(path: &Path) -> Option<PathBuf> {
@@ -9200,6 +11733,46 @@ fn builtin_commands() -> Vec<CommandSpec> {
             action: Action::GoToDefinition,
         },
         CommandSpec {
+            title: "LSP: Go to Declaration",
+            shortcut: "Ctrl+F12",
+            action: Action::GoToDeclaration,
+        },
+        CommandSpec {
+            title: "LSP: Go to Implementation",
+            shortcut: "",
+            action: Action::GoToImplementation,
+        },
+        CommandSpec {
+            title: "LSP: Go to Type Definition",
+            shortcut: "",
+            action: Action::GoToTypeDefinition,
+        },
+        CommandSpec {
+            title: "LSP: Document Symbols",
+            shortcut: "Ctrl+Shift+O",
+            action: Action::ShowDocumentSymbols,
+        },
+        CommandSpec {
+            title: "LSP: Workspace Symbols",
+            shortcut: "Ctrl+T",
+            action: Action::OpenWorkspaceSymbols,
+        },
+        CommandSpec {
+            title: "LSP: Find References",
+            shortcut: "Shift+F12",
+            action: Action::FindReferences,
+        },
+        CommandSpec {
+            title: "LSP: Format Document",
+            shortcut: "Ctrl+Shift+I",
+            action: Action::FormatDocument,
+        },
+        CommandSpec {
+            title: "LSP: Format Selection",
+            shortcut: "",
+            action: Action::FormatSelection,
+        },
+        CommandSpec {
             title: "LSP: Restart Server",
             shortcut: "",
             action: Action::RestartLsp,
@@ -9376,18 +11949,21 @@ mod tests {
         mpsc::UnboundedReceiver<TerminalEvent>,
         mpsc::UnboundedReceiver<ReviewEvent>,
         mpsc::UnboundedSender<ReviewEvent>,
+        mpsc::UnboundedReceiver<ScmEvent>,
     ) {
         let (tx, rx) = mpsc::unbounded_channel();
         let (review_tx, review_rx) = mpsc::unbounded_channel();
         let (search_tx, _search_rx) = mpsc::unbounded_channel();
         let (syntax_tx, _syntax_rx) = mpsc::unbounded_channel();
         let (lsp_tx, _lsp_rx) = mpsc::unbounded_channel();
+        let (scm_tx, scm_rx) = mpsc::unbounded_channel();
         let channels = AppChannels {
             events: tx,
             review: review_tx.clone(),
             search: search_tx,
             syntax: syntax_tx,
             lsp: lsp_tx,
+            scm: scm_tx,
         };
         let app = App::new(
             workspace.to_path_buf(),
@@ -9400,7 +11976,7 @@ mod tests {
             Vec::new(),
         )
         .unwrap();
-        (app, rx, review_rx, review_tx)
+        (app, rx, review_rx, review_tx, scm_rx)
     }
 
     fn new_app(
@@ -9408,7 +11984,8 @@ mod tests {
         config: Config,
         viewport: (u16, u16),
     ) -> (App, mpsc::UnboundedReceiver<TerminalEvent>) {
-        let (app, rx, _review_rx, _review_tx) = new_app_with_review(workspace, config, viewport);
+        let (app, rx, _review_rx, _review_tx, _scm_rx) =
+            new_app_with_review(workspace, config, viewport);
         (app, rx)
     }
 
@@ -9427,12 +12004,14 @@ mod tests {
         let (search_tx, search_rx) = mpsc::unbounded_channel();
         let (syntax_tx, syntax_rx) = mpsc::unbounded_channel();
         let (lsp_tx, _lsp_rx) = mpsc::unbounded_channel();
+        let (scm_tx, _scm_rx) = mpsc::unbounded_channel();
         let channels = AppChannels {
             events: tx,
             review: review_tx,
             search: search_tx,
             syntax: syntax_tx,
             lsp: lsp_tx,
+            scm: scm_tx,
         };
         let app = App::new(
             workspace.to_path_buf(),
@@ -9465,12 +12044,14 @@ mod tests {
         let (search_tx, _search_rx) = mpsc::unbounded_channel();
         let (syntax_tx, _syntax_rx) = mpsc::unbounded_channel();
         let (lsp_tx, lsp_rx) = mpsc::unbounded_channel();
+        let (scm_tx, _scm_rx) = mpsc::unbounded_channel();
         let channels = AppChannels {
             events: tx,
             review: review_tx,
             search: search_tx,
             syntax: syntax_tx,
             lsp: lsp_tx,
+            scm: scm_tx,
         };
         let app = App::new(
             workspace.to_path_buf(),
@@ -9819,12 +12400,14 @@ mod tests {
         let (search_tx, _search_rx) = mpsc::unbounded_channel();
         let (syntax_tx, _syntax_rx) = mpsc::unbounded_channel();
         let (lsp_tx, _lsp_rx) = mpsc::unbounded_channel();
+        let (scm_tx, _scm_rx) = mpsc::unbounded_channel();
         let channels = AppChannels {
             events: tx,
             review: review_tx,
             search: search_tx,
             syntax: syntax_tx,
             lsp: lsp_tx,
+            scm: scm_tx,
         };
         let app = App::new(
             temp.path().to_path_buf(),
@@ -10747,7 +13330,7 @@ mod tests {
         let temp = tempfile::tempdir().unwrap();
         let path = temp.path().join("watched.txt");
         fs::write(&path, "one\ntwo\n").unwrap();
-        let (mut app, _term_rx, mut review_rx, _review_tx) =
+        let (mut app, _term_rx, mut review_rx, _review_tx, _scm_rx) =
             new_app_with_review(temp.path(), review_config(ReviewMode::Passive), (140, 40));
         app.open_file(&path);
         fs::write(&path, "one\nTWO\n").unwrap();
@@ -10957,7 +13540,7 @@ mod tests {
             icon: "B".to_owned(),
         };
         config.terminal.presets.push(bell_preset);
-        let (mut app, mut rx, mut review_rx, _review_tx) =
+        let (mut app, mut rx, mut review_rx, _review_tx, _scm_rx) =
             new_app_with_review(temp.path(), config, (140, 24));
         app.open_file(&path);
 
@@ -14205,7 +16788,7 @@ fn main() {
         let temp = tempfile::tempdir().unwrap();
         fs::write(temp.path().join("keep.txt"), "k\n").unwrap();
         fs::write(temp.path().join("gone.txt"), "g\n").unwrap();
-        let (mut app, _rx, mut review_rx, _review_tx) =
+        let (mut app, _rx, mut review_rx, _review_tx, _scm_rx) =
             new_app_with_review(temp.path(), Config::default(), (120, 30));
         app.open_file(temp.path().join("gone.txt"));
         assert_eq!(app.tree.selected().unwrap().name, "gone.txt");
@@ -14244,7 +16827,7 @@ fn main() {
         let temp2 = tempfile::tempdir().unwrap();
         fs::create_dir_all(temp2.path().join("sub")).unwrap();
         fs::write(temp2.path().join("sub/x.txt"), "x\n").unwrap();
-        let (mut app2, _rx2, mut review_rx2, _review_tx2) =
+        let (mut app2, _rx2, mut review_rx2, _review_tx2, _scm_rx2) =
             new_app_with_review(temp2.path(), Config::default(), (120, 30));
         app2.tree.select_index(0);
         app2.handle_action(Action::ExplorerExpand);
@@ -14742,12 +17325,8 @@ fn main() {
         });
         assert!(app.pending_lsp.is_empty());
 
-        app.pending_lsp.insert(
-            7,
-            PendingLspRequest::Definition {
-                path_key: key.clone(),
-            },
-        );
+        app.pending_lsp
+            .insert(7, PendingLspRequest::Definition { path_key: key });
         app.handle_lsp_event(LspEvent::ServerState {
             language: "rust".to_owned(),
             server: "mock".to_owned(),
@@ -14756,7 +17335,46 @@ fn main() {
             message: None,
             instance: 0,
         });
+        assert!(
+            app.pending_lsp.contains_key(&7),
+            "Offline must not globally cancel unrelated pending requests"
+        );
+        app.handle_lsp_event(LspEvent::RequestError {
+            request_id: 7,
+            message: "server offline".to_owned(),
+        });
         assert!(app.pending_lsp.is_empty());
+    }
+
+    #[test]
+    fn lsp_offline_does_not_touch_workspace_symbols_or_unrelated_requests() {
+        let temp = workspace_fixture();
+        let (mut app, _rx) = new_app(temp.path(), Config::default(), (120, 30));
+        let key = kurode_review::normalize_path_key(&temp.path().join("src/main.rs"));
+        let generation = app.workspace_symbols_generation;
+        app.pending_lsp.insert(
+            81,
+            PendingLspRequest::Completion {
+                path_key: key.clone(),
+                line: 0,
+                col: 0,
+                trigger_character: None,
+            },
+        );
+        app.pending_lsp
+            .insert(82, PendingLspRequest::WorkspaceSymbols { generation });
+        app.handle_lsp_event(LspEvent::ServerState {
+            language: "rust".to_owned(),
+            server: "mock".to_owned(),
+            root: app.workspace_root.clone(),
+            state: LspServerState::Offline,
+            message: Some("crashed".to_owned()),
+            instance: 1,
+        });
+        assert!(app.pending_lsp.contains_key(&81));
+        assert!(app.pending_lsp.contains_key(&82));
+        assert!(!app.workspace_symbols_unavailable);
+        assert!(!app.workspace_symbols_completed);
     }
 
     #[test]
@@ -15200,7 +17818,7 @@ fn main() {
                 }
         }));
 
-        // Output and Terminal are reserved tabs with placeholder content.
+        // Output and Terminal tabs render their real panels.
         click_hit(
             &mut app,
             HitTarget::BottomPanelTab {
@@ -15211,7 +17829,7 @@ fn main() {
         let rendered = render_text(&mut app, 140, 40);
         assert!(rendered.contains("No output yet"), "{rendered}");
         assert!(
-            rendered.contains("Reserved for future tool output"),
+            rendered.contains("Tool, LSP and review messages"),
             "{rendered}"
         );
 
@@ -15222,8 +17840,9 @@ fn main() {
             },
         );
         let rendered = render_text(&mut app, 140, 40);
+        assert!(app.panel_terminal.is_some(), "{rendered}");
         assert!(
-            rendered.contains("reserved for a future milestone"),
+            !rendered.contains("reserved for a future milestone"),
             "{rendered}"
         );
 
@@ -15552,12 +18171,14 @@ fn main() {
         let (search_tx, _search_rx) = mpsc::unbounded_channel();
         let (syntax_tx, _syntax_rx) = mpsc::unbounded_channel();
         let (lsp_tx, _lsp_rx) = mpsc::unbounded_channel();
+        let (scm_tx, _scm_rx) = mpsc::unbounded_channel();
         let channels = AppChannels {
             events: tx,
             review: review_tx,
             search: search_tx,
             syntax: syntax_tx,
             lsp: lsp_tx,
+            scm: scm_tx,
         };
         let mut app = App::new(
             temp.path().to_path_buf(),
@@ -15616,12 +18237,14 @@ fn main() {
         let (search_tx2, _search_rx2) = mpsc::unbounded_channel();
         let (syntax_tx2, _syntax_rx2) = mpsc::unbounded_channel();
         let (lsp_tx2, _lsp_rx2) = mpsc::unbounded_channel();
+        let (scm_tx2, _scm_rx2) = mpsc::unbounded_channel();
         let channels2 = AppChannels {
             events: tx2,
             review: review_tx2,
             search: search_tx2,
             syntax: syntax_tx2,
             lsp: lsp_tx2,
+            scm: scm_tx2,
         };
         let mut restarted = App::new(
             temp.path().to_path_buf(),
@@ -16079,5 +18702,3468 @@ fn main() {
             app.review.file_review(&path).is_some(),
             "the existing baseline review snapshot must be preserved"
         );
+        assert!(
+            app.output_log
+                .iter()
+                .any(|entry| entry.source == "Review" && !entry.message.is_empty()),
+            "review refresh errors must also be recorded in the Output panel log"
+        );
+    }
+
+    #[test]
+    fn output_panel_logs_lsp_errors_scrolls_and_clears() {
+        let temp = workspace_fixture();
+        let (mut app, _rx) = new_app(temp.path(), Config::default(), (140, 40));
+        app.handle_action(Action::ToggleBottomPanel);
+        let _ = render_text(&mut app, 140, 40);
+        click_hit(
+            &mut app,
+            HitTarget::BottomPanelTab {
+                tab: BottomPanelTab::Output,
+            },
+        );
+        app.handle_lsp_event(LspEvent::ServerState {
+            language: "rust".to_owned(),
+            server: "rust-analyzer".to_owned(),
+            root: app.workspace_root.clone(),
+            state: LspServerState::Offline,
+            message: Some("crashed".to_owned()),
+            instance: 1,
+        });
+        assert!(
+            app.output_log
+                .iter()
+                .any(|entry| entry.message.contains("rust-analyzer offline: crashed")),
+            "{:?}",
+            app.output_log
+        );
+        let rendered = render_text(&mut app, 140, 40);
+        assert!(
+            rendered.contains("[LSP] rust-analyzer offline: crashed"),
+            "{rendered}"
+        );
+        assert!(
+            app.ui
+                .hits
+                .regions()
+                .iter()
+                .any(|region| region.target == HitTarget::BottomPanelContent)
+        );
+        click_hit(&mut app, HitTarget::BottomPanelContent);
+        assert!(app.output_focused);
+        assert!(!app.problems_focused);
+
+        for index in 0..25 {
+            app.push_output(LogLevel::Info, "Test", format!("tail-{index}"));
+        }
+        let rendered = render_text(&mut app, 140, 40);
+        assert!(rendered.contains("tail-24"), "{rendered}");
+        assert!(
+            !rendered.contains("rust-analyzer offline: crashed"),
+            "newest lines fill the panel and older lines scroll out: {rendered}"
+        );
+        press(&mut app, KeyCode::Up, KeyModifiers::NONE);
+        assert_eq!(app.output_scroll, 1);
+        press(&mut app, KeyCode::PageUp, KeyModifiers::NONE);
+        assert!(app.output_scroll > 1);
+        press(&mut app, KeyCode::PageDown, KeyModifiers::NONE);
+        assert_eq!(app.output_scroll, 1);
+        press(&mut app, KeyCode::End, KeyModifiers::NONE);
+        assert_eq!(app.output_scroll, 0);
+        press(&mut app, KeyCode::Home, KeyModifiers::NONE);
+        assert!(app.output_scroll > 0);
+
+        // Ctrl+K clears the log while Output is focused.
+        press(&mut app, KeyCode::Char('k'), KeyModifiers::CONTROL);
+        assert!(app.output_log.is_empty());
+        assert_eq!(app.output_scroll, 0);
+        let rendered = render_text(&mut app, 140, 40);
+        assert!(rendered.contains("No output yet"), "{rendered}");
+        press(&mut app, KeyCode::Esc, KeyModifiers::NONE);
+        assert!(!app.ui.layout_state.bottom_panel_open);
+        assert!(!app.output_focused);
+    }
+
+    #[test]
+    fn panel_terminal_is_isolated_resizes_focuses_and_receives_input() {
+        let temp = workspace_fixture();
+        let (mut app, _rx) = new_app(temp.path(), shell_only_config(), (140, 40));
+        let notes = temp.path().join("notes.txt");
+        app.open_file(&notes);
+        let _ = render_text(&mut app, 140, 40);
+        click_hit(&mut app, HitTarget::TopToggleBottomPanel);
+        let _ = render_text(&mut app, 140, 40);
+        click_hit(
+            &mut app,
+            HitTarget::BottomPanelTab {
+                tab: BottomPanelTab::Terminal,
+            },
+        );
+        let panel_id = app.panel_terminal.expect("terminal tab must spawn a shell");
+        assert!(app.active_terminal.is_none());
+        assert_eq!(app.focus, Focus::Editor);
+
+        app.spawn_preset(0, false);
+        let ai_id = app.active_terminal.expect("AI dock preset must spawn");
+        assert_ne!(panel_id, ai_id);
+        let rendered = render_text(&mut app, 140, 40);
+        let dock_ids: Vec<SessionId> = app
+            .ui
+            .hits
+            .regions()
+            .iter()
+            .filter_map(|region| match region.target {
+                HitTarget::DockTab { id } => Some(id),
+                _ => None,
+            })
+            .collect();
+        assert!(dock_ids.contains(&ai_id), "{dock_ids:?}");
+        assert!(
+            !dock_ids.contains(&panel_id),
+            "bottom panel terminal must not appear as an AI dock tab: {dock_ids:?}"
+        );
+
+        app.flush_pending_resize();
+        let layout = app.current_layout();
+        let dock_size = layout.terminal_size().expect("dock terminal size");
+        let panel = layout.bottom_panel.expect("open bottom panel");
+        let panel_size = (panel.width, panel.height.saturating_sub(2));
+        assert_eq!(
+            app.terminals.session(ai_id).unwrap().current_size(),
+            dock_size,
+            "AI dock session keeps dock dimensions"
+        );
+        assert_eq!(
+            app.terminals.session(panel_id).unwrap().current_size(),
+            panel_size,
+            "bottom terminal uses bottom panel content dimensions"
+        );
+
+        let _ = render_text(&mut app, 140, 40);
+        click_hit(&mut app, HitTarget::BottomPanelContent);
+        assert!(app.panel_terminal_focused);
+        assert!(!app.output_focused);
+        assert!(!app.problems_focused);
+        assert_eq!(app.focus, Focus::Editor);
+
+        let before = app.active_tab().unwrap().document.text();
+        press(&mut app, KeyCode::Char('x'), KeyModifiers::NONE);
+        assert_eq!(
+            app.active_tab().unwrap().document.text(),
+            before,
+            "keys typed in the focused panel terminal must not edit the file"
+        );
+        app.clipboard_read_override = Some(Ok("terminal clipboard".to_owned()));
+        app.handle_crossterm_event(CrosstermEvent::Paste("terminal paste".to_owned()));
+        assert_eq!(
+            app.active_tab().unwrap().document.text(),
+            before,
+            "paste in the panel terminal must not split into the editor"
+        );
+
+        press(&mut app, KeyCode::Char('j'), KeyModifiers::CONTROL);
+        assert!(!app.ui.layout_state.bottom_panel_open);
+        assert!(!app.panel_terminal_focused);
+        assert!(!app.output_focused);
+        assert!(!app.problems_focused);
+        assert!(
+            rendered.contains("Shell") || rendered.contains("AI") || !rendered.is_empty(),
+            "render must stay valid with both dock and bottom terminals"
+        );
+    }
+
+    #[test]
+    fn source_control_sidebar_stages_commits_and_navigates() {
+        let temp = workspace_fixture();
+        let root = temp.path();
+        let mut options = git2::RepositoryInitOptions::new();
+        options.initial_head("master");
+        let raw = git2::Repository::init_opts(root, &options).unwrap();
+        {
+            let mut config = raw.config().unwrap();
+            config.set_str("user.name", "Kurode Test").unwrap();
+            config.set_str("user.email", "test@example.com").unwrap();
+        }
+        drop(raw);
+        let git_repo = kurode_review::ScmRepository::open(root).unwrap();
+        git_repo.stage_all().unwrap();
+        git_repo.commit("initial").unwrap();
+        drop(git_repo);
+
+        let (mut app, _rx) = new_app(root, Config::default(), (140, 40));
+        app.refresh_scm_status();
+        assert!(app.scm.is_some());
+        assert!(app.scm_status.is_some());
+        let _ = render_text(&mut app, 140, 40);
+        assert!(
+            app.ui
+                .hits
+                .regions()
+                .iter()
+                .any(|region| region.target == HitTarget::ActivitySourceControl)
+        );
+        click_hit(&mut app, HitTarget::ActivitySourceControl);
+        assert_eq!(app.ui.layout_state.sidebar_view, SidebarView::SourceControl);
+        assert_eq!(app.focus, Focus::Explorer);
+        let rendered = render_text(&mut app, 140, 40);
+        assert!(rendered.contains("SOURCE CONTROL"), "{rendered}");
+        assert!(rendered.contains("master"), "{rendered}");
+        assert!(rendered.contains("Working tree clean"), "{rendered}");
+
+        fs::write(root.join("notes.txt"), "changed\n").unwrap();
+        fs::write(root.join("new.txt"), "new\n").unwrap();
+        app.refresh_scm_status();
+        let status = app.scm_status.as_ref().unwrap();
+        assert_eq!(status.unstaged.len(), 1);
+        assert_eq!(status.untracked.len(), 1);
+        let entries = status.grouped_entries();
+        assert_eq!(entries[0].group, ScmGroup::Changes);
+        assert_eq!(entries[0].change.path, PathBuf::from("notes.txt"));
+        assert_eq!(entries[1].group, ScmGroup::Untracked);
+        assert_eq!(entries[1].change.path, PathBuf::from("new.txt"));
+        let rendered = render_text(&mut app, 140, 40);
+        assert!(rendered.contains("CHANGES (1)"), "{rendered}");
+        assert!(rendered.contains("UNTRACKED (1)"), "{rendered}");
+
+        click_hit(&mut app, HitTarget::ScmStageAction { index: 0 });
+        assert_eq!(app.focus, Focus::Explorer);
+        let status = app.scm_status.as_ref().unwrap();
+        assert_eq!(status.staged.len(), 1);
+        assert_eq!(status.staged[0].path, PathBuf::from("notes.txt"));
+        assert!(status.unstaged.is_empty());
+        assert_eq!(status.untracked.len(), 1);
+
+        let _ = render_text(&mut app, 140, 40);
+        press(&mut app, KeyCode::Down, KeyModifiers::NONE);
+        assert_eq!(app.scm_selected, 1);
+        press(&mut app, KeyCode::Char(' '), KeyModifiers::NONE);
+        let status = app.scm_status.as_ref().unwrap();
+        assert_eq!(status.staged.len(), 2);
+        assert!(status.untracked.is_empty());
+
+        // Staged entries open a HEAD <-> Index diff; Esc closes it.
+        let _ = render_text(&mut app, 140, 40);
+        click_hit(&mut app, HitTarget::ScmFile { index: 0 });
+        let staged_diff = app.diff_view.as_ref().expect("staged diff view");
+        let staged_git = staged_diff.git.as_ref().expect("staged diff metadata");
+        assert_eq!(
+            (staged_git.old_label, staged_git.new_label),
+            ("HEAD", "Index")
+        );
+        assert!(!staged_git.review.hunks.is_empty());
+        press(&mut app, KeyCode::Esc, KeyModifiers::NONE);
+        assert!(app.diff_view.is_none());
+
+        let _ = render_text(&mut app, 140, 40);
+        click_hit(&mut app, HitTarget::ScmCommitInput);
+        assert!(app.scm_commit_focused);
+        app.handle_crossterm_event(CrosstermEvent::Paste("add files".to_owned()));
+        assert_eq!(app.scm_commit_message, "add files");
+        assert!(
+            app.output_log
+                .iter()
+                .any(|entry| entry.source == "Git" && entry.message.contains("Staged"))
+        );
+        press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+        assert!(app.scm_commit_message.is_empty());
+        assert!(app.scm_status.as_ref().unwrap().staged.is_empty());
+        let head = app.scm.as_ref().unwrap().head_summary().unwrap().unwrap();
+        assert_eq!(head.summary, "add files");
+        assert!(
+            app.output_log
+                .iter()
+                .any(|entry| entry.source == "Git" && entry.message.contains("Committed"))
+        );
+
+        fs::write(root.join("notes.txt"), "second\n").unwrap();
+        app.refresh_scm_status();
+        let _ = render_text(&mut app, 140, 40);
+        click_hit(&mut app, HitTarget::ScmStageAction { index: 0 });
+        assert_eq!(app.scm_status.as_ref().unwrap().staged.len(), 1);
+        let _ = render_text(&mut app, 140, 40);
+        click_hit(&mut app, HitTarget::ScmStageAction { index: 0 });
+        assert!(app.scm_status.as_ref().unwrap().staged.is_empty());
+        assert_eq!(app.scm_status.as_ref().unwrap().unstaged.len(), 1);
+
+        let _ = render_text(&mut app, 140, 40);
+        click_hit(&mut app, HitTarget::ScmFile { index: 0 });
+        assert_eq!(app.focus, Focus::Editor);
+        let diff = app.diff_view.as_ref().expect("Git diff view must open");
+        let git = diff.git.as_ref().expect("Git diff metadata");
+        assert_eq!((git.old_label, git.new_label), ("Index", "Working Tree"));
+        assert!(!git.review.hunks.is_empty());
+        let rendered = render_text(&mut app, 140, 40);
+        assert!(rendered.contains("Git Diff"), "{rendered}");
+        assert!(rendered.contains("notes.txt"), "{rendered}");
+        assert!(rendered.contains("Index → Working"), "{rendered}");
+        assert!(rendered.contains("changed"), "{rendered}");
+        assert!(rendered.contains("second"), "{rendered}");
+        assert!(rendered.contains("Open"), "{rendered}");
+        assert!(!rendered.contains("Accept"), "{rendered}");
+        assert!(!rendered.contains("All OK"), "{rendered}");
+        assert!(
+            app.ui
+                .hits
+                .regions()
+                .iter()
+                .any(|region| region.target == HitTarget::DiffOpenFile)
+        );
+        click_hit(&mut app, HitTarget::DiffLayoutSideBySide);
+        assert_eq!(
+            app.diff_view.as_ref().unwrap().layout,
+            DiffLayout::SideBySide
+        );
+        let _ = render_text(&mut app, 140, 40);
+        click_hit(&mut app, HitTarget::DiffOpenFile);
+        assert!(app.diff_view.is_none());
+        assert_eq!(app.focus, Focus::Editor);
+        assert!(
+            app.active_tab()
+                .and_then(|tab| tab.document.path())
+                .is_some_and(|path| path.ends_with("notes.txt"))
+        );
+
+        let _ = render_text(&mut app, 140, 40);
+        click_hit(&mut app, HitTarget::ActivityExplorer);
+        assert_eq!(app.ui.layout_state.sidebar_view, SidebarView::Explorer);
+    }
+
+    #[test]
+    fn source_control_sidebar_without_git_repository_renders_guidance() {
+        let temp = workspace_fixture();
+        let (mut app, _rx) = new_app(temp.path(), Config::default(), (140, 40));
+        let _ = render_text(&mut app, 140, 40);
+        click_hit(&mut app, HitTarget::ActivitySourceControl);
+        assert_eq!(app.ui.layout_state.sidebar_view, SidebarView::SourceControl);
+        assert!(app.scm.is_none());
+        let rendered = render_text(&mut app, 140, 40);
+        assert!(rendered.contains("SOURCE CONTROL"), "{rendered}");
+        assert!(rendered.contains("No Git repository"), "{rendered}");
+    }
+
+    fn init_test_repo(root: &Path, files: &[(&str, &str)]) {
+        let raw = git2::Repository::init(root).unwrap();
+        {
+            let mut config = raw.config().unwrap();
+            config.set_str("user.name", "Kurode Test").unwrap();
+            config.set_str("user.email", "test@example.com").unwrap();
+        }
+        drop(raw);
+        for (name, content) in files {
+            let path = root.join(name);
+            if let Some(parent) = path.parent() {
+                fs::create_dir_all(parent).unwrap();
+            }
+            fs::write(&path, content).unwrap();
+        }
+        let repo = kurode_review::ScmRepository::open(root).unwrap();
+        repo.stage_all().unwrap();
+        repo.commit("initial").unwrap();
+    }
+
+    fn wait_for_scm_event(app: &mut App, rx: &mut mpsc::UnboundedReceiver<ScmEvent>, label: &str) {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            match rx.try_recv() {
+                Ok(event) => {
+                    app.handle_scm_event(event);
+                    return;
+                }
+                Err(mpsc::error::TryRecvError::Empty) if Instant::now() < deadline => {
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                Err(error) => panic!("SCM event ({label}) did not arrive: {error:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn panel_terminal_isolates_editor_shortcuts_and_keeps_escape_hatches() {
+        let temp = workspace_fixture();
+        let notes = temp.path().join("notes.txt");
+        let (mut app, _rx) = new_app(temp.path(), shell_only_config(), (140, 40));
+        app.open_file(&notes);
+        press(&mut app, KeyCode::Char('A'), KeyModifiers::SHIFT);
+        let before = app.tabs[0].document.text();
+        let disk_before = fs::read_to_string(&notes).unwrap();
+        let _ = render_text(&mut app, 140, 40);
+        click_hit(&mut app, HitTarget::TopToggleBottomPanel);
+        let _ = render_text(&mut app, 140, 40);
+        click_hit(
+            &mut app,
+            HitTarget::BottomPanelTab {
+                tab: BottomPanelTab::Terminal,
+            },
+        );
+        let _ = render_text(&mut app, 140, 40);
+        click_hit(&mut app, HitTarget::BottomPanelContent);
+        assert!(app.panel_terminal_focused);
+        assert!(app.panel_terminal.is_some());
+
+        for (code, modifiers) in [
+            (KeyCode::Char('z'), KeyModifiers::CONTROL),
+            (KeyCode::Char('y'), KeyModifiers::CONTROL),
+            (KeyCode::Char('s'), KeyModifiers::CONTROL),
+            (KeyCode::Char('w'), KeyModifiers::CONTROL),
+            (KeyCode::Char('y'), KeyModifiers::ALT),
+            (KeyCode::Char('n'), KeyModifiers::ALT),
+            (KeyCode::Char('1'), KeyModifiers::ALT),
+        ] {
+            press(&mut app, code, modifiers);
+            if modifiers == KeyModifiers::ALT && code == KeyCode::Char('1') {
+                assert_eq!(app.focus, Focus::Explorer);
+                // Return focus to the panel terminal through the body click path.
+                press(&mut app, KeyCode::Char('2'), KeyModifiers::ALT);
+            }
+        }
+        assert_eq!(app.tabs[0].document.text(), before);
+        assert!(app.tabs[0].document.is_dirty());
+        assert_eq!(fs::read_to_string(&notes).unwrap(), disk_before);
+        assert_eq!(app.tabs.len(), 1);
+        assert!(app.diff_view.is_none());
+        assert!(app.rename_prompt.is_none());
+
+        press(&mut app, KeyCode::Char('j'), KeyModifiers::CONTROL);
+        assert!(!app.ui.layout_state.bottom_panel_open);
+        assert!(!app.panel_terminal_focused);
+    }
+
+    #[test]
+    fn output_focus_isolates_editor_shortcuts_and_keeps_layout_chords() {
+        let temp = workspace_fixture();
+        let notes = temp.path().join("notes.txt");
+        let (mut app, _rx) = new_app(temp.path(), Config::default(), (140, 40));
+        app.open_file(&notes);
+        press(&mut app, KeyCode::Char('A'), KeyModifiers::SHIFT);
+        let before = app.tabs[0].document.text();
+        let disk_before = fs::read_to_string(&notes).unwrap();
+        let _ = render_text(&mut app, 140, 40);
+        click_hit(&mut app, HitTarget::TopToggleBottomPanel);
+        let _ = render_text(&mut app, 140, 40);
+        click_hit(
+            &mut app,
+            HitTarget::BottomPanelTab {
+                tab: BottomPanelTab::Output,
+            },
+        );
+        let _ = render_text(&mut app, 140, 40);
+        click_hit(&mut app, HitTarget::BottomPanelContent);
+        assert!(app.output_focused);
+
+        for (code, modifiers) in [
+            (KeyCode::Char('z'), KeyModifiers::CONTROL),
+            (KeyCode::Char('y'), KeyModifiers::CONTROL),
+            (KeyCode::Char('s'), KeyModifiers::CONTROL),
+            (KeyCode::Char('w'), KeyModifiers::CONTROL),
+            (KeyCode::Char('f'), KeyModifiers::CONTROL),
+            (KeyCode::Char('y'), KeyModifiers::ALT),
+            (KeyCode::Char('n'), KeyModifiers::ALT),
+        ] {
+            press(&mut app, code, modifiers);
+        }
+        assert_eq!(app.tabs[0].document.text(), before);
+        assert!(app.tabs[0].document.is_dirty());
+        assert_eq!(fs::read_to_string(&notes).unwrap(), disk_before);
+        assert_eq!(app.tabs.len(), 1);
+        assert!(app.find.is_none());
+        assert!(app.diff_view.is_none());
+
+        // Safe layout chords still work.
+        press(&mut app, KeyCode::Char('b'), KeyModifiers::CONTROL);
+        assert!(app.ui.layout_state.sidebar_collapsed);
+        press(&mut app, KeyCode::Char('b'), KeyModifiers::CONTROL);
+        assert!(!app.ui.layout_state.sidebar_collapsed);
+        assert!(app.output_focused);
+        press(&mut app, KeyCode::Char('j'), KeyModifiers::CONTROL);
+        assert!(!app.ui.layout_state.bottom_panel_open);
+        assert!(!app.output_focused);
+    }
+
+    #[test]
+    fn git_diff_view_blocks_hidden_editor_actions_and_keeps_diff_keys() {
+        let temp = tempfile::tempdir().unwrap();
+        let notes = temp.path().join("notes.txt");
+        let original: String = (1..=12).map(|i| format!("line {i}\n")).collect();
+        init_test_repo(temp.path(), &[("notes.txt", &original)]);
+        let updated = original.replacen("line 2\n", "changed 2\n", 1).replacen(
+            "line 11\n",
+            "changed 11\n",
+            1,
+        );
+        fs::write(&notes, &updated).unwrap();
+
+        let (mut app, _rx) = new_app(temp.path(), Config::default(), (140, 40));
+        app.open_file(&notes);
+        press(&mut app, KeyCode::Char('X'), KeyModifiers::SHIFT);
+        let hidden_text = app.tabs[0].document.text();
+        assert!(app.tabs[0].document.is_dirty());
+        app.refresh_scm_status();
+        let entries = app.scm_status.as_ref().unwrap().grouped_entries();
+        let changes_index = entries
+            .iter()
+            .position(|entry| entry.group == ScmGroup::Changes)
+            .expect("unstaged entry");
+        app.open_scm_diff(changes_index);
+        let diff_key = app.diff_view.as_ref().unwrap().path.clone();
+        assert!(app.git_diff_active());
+        assert!(
+            app.diff_view
+                .as_ref()
+                .unwrap()
+                .git
+                .as_ref()
+                .unwrap()
+                .review
+                .hunks
+                .len()
+                >= 2
+        );
+
+        let disk_before = fs::read_to_string(&notes).unwrap();
+        for (code, modifiers) in [
+            (KeyCode::Char('z'), KeyModifiers::CONTROL),
+            (KeyCode::Char('y'), KeyModifiers::CONTROL),
+            (KeyCode::Char('s'), KeyModifiers::CONTROL),
+            (KeyCode::Char('w'), KeyModifiers::CONTROL),
+            (KeyCode::Char('f'), KeyModifiers::CONTROL),
+            (KeyCode::Char('h'), KeyModifiers::CONTROL),
+            (KeyCode::F(2), KeyModifiers::NONE),
+            (KeyCode::Char('.'), KeyModifiers::CONTROL),
+            (KeyCode::Char(' '), KeyModifiers::CONTROL),
+            (KeyCode::Char('k'), KeyModifiers::CONTROL),
+            (KeyCode::Char('i'), KeyModifiers::CONTROL),
+            (KeyCode::Char('\\'), KeyModifiers::CONTROL),
+        ] {
+            press(&mut app, code, modifiers);
+        }
+        for action in [
+            Action::Save,
+            Action::Undo,
+            Action::Redo,
+            Action::InsertText("oops".to_owned()),
+            Action::OpenFind,
+            Action::TabClose,
+            Action::ShowCodeActions,
+            Action::TriggerCompletion,
+            Action::TriggerSignatureHelp,
+            Action::RenameSymbol,
+            Action::RestartLsp,
+            Action::GoToDefinition,
+            Action::ShowHover,
+        ] {
+            app.handle_action(action);
+        }
+        assert_eq!(app.tabs[0].document.text(), hidden_text);
+        assert!(app.tabs[0].document.is_dirty());
+        assert_eq!(fs::read_to_string(&notes).unwrap(), disk_before);
+        assert_eq!(app.tabs.len(), 1);
+        assert!(app.find.is_none());
+        assert!(app.rename_prompt.is_none());
+        assert!(app.code_actions.is_none());
+        assert!(app.completion.is_none());
+        assert!(app.signature.is_none());
+        assert!(app.hover.is_none());
+        assert!(app.pending_ctrl_k.is_none());
+        assert!(app.git_diff_active());
+        assert_eq!(app.diff_view.as_ref().unwrap().path, diff_key);
+
+        // Diff-specific keys still work: hunk navigation, layout toggle, guards.
+        let selected_before = app.selected_hunk_index(&diff_key);
+        press(&mut app, KeyCode::Char(']'), KeyModifiers::ALT);
+        assert_ne!(app.selected_hunk_index(&diff_key), selected_before);
+        press(&mut app, KeyCode::Char('['), KeyModifiers::ALT);
+        assert_eq!(app.selected_hunk_index(&diff_key), selected_before);
+
+        let layout_before = app.diff_view.as_ref().unwrap().layout;
+        press(&mut app, KeyCode::Char('v'), KeyModifiers::ALT);
+        assert_ne!(app.diff_view.as_ref().unwrap().layout, layout_before);
+
+        press(&mut app, KeyCode::Char('y'), KeyModifiers::ALT);
+        assert!(app.git_diff_active());
+        assert!(
+            app.toast
+                .as_ref()
+                .is_some_and(|toast| toast.message.contains("Git diff view")),
+            "{:?}",
+            app.toast
+        );
+        press(&mut app, KeyCode::Char('n'), KeyModifiers::ALT);
+        assert!(app.git_diff_active());
+        assert!(
+            app.toast
+                .as_ref()
+                .is_some_and(|toast| toast.message.contains("Git diff view"))
+        );
+
+        press(&mut app, KeyCode::Char('d'), KeyModifiers::ALT);
+        assert!(app.git_diff_active());
+        assert_eq!(app.diff_view.as_ref().unwrap().path, diff_key);
+        assert!(
+            app.toast
+                .as_ref()
+                .is_some_and(|toast| toast.message.contains("Git diff is already open")),
+            "{:?}",
+            app.toast
+        );
+
+        press(&mut app, KeyCode::Char('f'), KeyModifiers::CONTROL);
+        assert!(app.find.is_none());
+        assert!(app.git_diff_active());
+        app.toast = None;
+        app.open_find(false);
+        assert!(app.find.is_none());
+        assert!(
+            app.toast
+                .as_ref()
+                .is_some_and(|toast| toast.message.contains("Close the Git diff")),
+            "{:?}",
+            app.toast
+        );
+
+        press(&mut app, KeyCode::Esc, KeyModifiers::NONE);
+        assert!(app.diff_view.is_none());
+
+        // Opening a Git diff closes a find bar that was open on the hidden tab.
+        app.handle_action(Action::OpenFind);
+        assert!(app.find.is_some());
+        app.open_scm_diff(changes_index);
+        assert!(app.find.is_none());
+        assert!(app.git_diff_active());
+
+        // `o` opens the source file through the shared missing-file guard path.
+        press(&mut app, KeyCode::Char('o'), KeyModifiers::NONE);
+        assert!(app.diff_view.is_none());
+        assert_eq!(
+            kurode_review::normalize_path_key(app.active_tab().unwrap().document.path().unwrap()),
+            kurode_review::normalize_path_key(&notes)
+        );
+    }
+
+    #[test]
+    fn commit_input_with_git_diff_isolates_esc_paste_and_editor_chords() {
+        let temp = tempfile::tempdir().unwrap();
+        let notes = temp.path().join("notes.txt");
+        init_test_repo(temp.path(), &[("notes.txt", "base\n")]);
+        fs::write(&notes, "changed\n").unwrap();
+        let (mut app, _rx) = new_app(temp.path(), Config::default(), (140, 40));
+        app.open_file(&notes);
+        press(&mut app, KeyCode::Char('A'), KeyModifiers::SHIFT);
+        let editor_before = app.tabs[0].document.text();
+        let disk_before = fs::read_to_string(&notes).unwrap();
+        app.refresh_scm_status();
+        let entries = app.scm_status.as_ref().unwrap().grouped_entries();
+        let index = entries
+            .iter()
+            .position(|entry| entry.group == ScmGroup::Changes)
+            .unwrap();
+        app.open_scm_diff(index);
+        assert!(app.git_diff_active());
+
+        app.scm_focus_commit_input();
+        assert!(app.scm_commit_focused);
+        assert_eq!(app.focus, Focus::Explorer);
+        press(&mut app, KeyCode::Esc, KeyModifiers::NONE);
+        assert!(!app.scm_commit_focused);
+        assert!(
+            app.git_diff_active(),
+            "Esc exits commit input before closing diff"
+        );
+
+        app.scm_focus_commit_input();
+        for (code, modifiers) in [
+            (KeyCode::Char('z'), KeyModifiers::CONTROL),
+            (KeyCode::Char('s'), KeyModifiers::CONTROL),
+            (KeyCode::Char('w'), KeyModifiers::CONTROL),
+            (KeyCode::Char('f'), KeyModifiers::CONTROL),
+        ] {
+            press(&mut app, code, modifiers);
+        }
+        assert!(app.scm_commit_message.is_empty());
+        assert_eq!(app.tabs[0].document.text(), editor_before);
+        assert_eq!(fs::read_to_string(&notes).unwrap(), disk_before);
+        assert_eq!(app.tabs.len(), 1);
+        assert!(app.find.is_none());
+        assert!(app.git_diff_active());
+
+        press(&mut app, KeyCode::Char('m'), KeyModifiers::NONE);
+        press(&mut app, KeyCode::Char('s'), KeyModifiers::NONE);
+        app.handle_crossterm_event(CrosstermEvent::Paste("g".to_owned()));
+        assert_eq!(app.scm_commit_message, "msg");
+        assert_eq!(app.tabs[0].document.text(), editor_before);
+        assert_eq!(fs::read_to_string(&notes).unwrap(), disk_before);
+        assert!(app.git_diff_active());
+
+        press(&mut app, KeyCode::Esc, KeyModifiers::NONE);
+        assert!(!app.scm_commit_focused);
+        assert!(app.git_diff_active());
+
+        press(&mut app, KeyCode::Char('q'), KeyModifiers::CONTROL);
+        assert!(app.should_quit());
+        app.should_quit = false;
+        assert!(app.git_diff_active());
+    }
+
+    #[test]
+    fn git_diff_refresh_matches_group_then_follows_stage_and_closes_on_clean() {
+        let temp = tempfile::tempdir().unwrap();
+        let notes = temp.path().join("notes.txt");
+        init_test_repo(temp.path(), &[("notes.txt", "base\n")]);
+        fs::write(&notes, "staged\n").unwrap();
+        {
+            let repo = kurode_review::ScmRepository::open(temp.path()).unwrap();
+            repo.stage(&[PathBuf::from("notes.txt")]).unwrap();
+        }
+        fs::write(&notes, "working\n").unwrap();
+
+        let (mut app, _rx) = new_app(temp.path(), Config::default(), (140, 40));
+        app.refresh_scm_status();
+        let entries = app.scm_status.as_ref().unwrap().grouped_entries();
+        let staged_index = entries
+            .iter()
+            .position(|entry| entry.group == ScmGroup::Staged)
+            .expect("staged entry");
+        let changes_index = entries
+            .iter()
+            .position(|entry| entry.group == ScmGroup::Changes)
+            .expect("changes entry");
+        assert_ne!(staged_index, changes_index);
+        app.open_scm_diff(changes_index);
+        let git = app.diff_view.as_ref().unwrap().git.as_ref().unwrap();
+        assert_eq!((git.old_label, git.new_label), ("Index", "Working Tree"));
+        assert_eq!(git.group, ScmGroup::Changes);
+        assert_eq!(git.review.disk_text, "working\n");
+
+        // Refresh must keep the Changes group even though Staged sorts first.
+        app.refresh_scm_status();
+        let git = app.diff_view.as_ref().unwrap().git.as_ref().unwrap();
+        assert_eq!((git.old_label, git.new_label), ("Index", "Working Tree"));
+        assert_eq!(git.group, ScmGroup::Changes);
+        assert_eq!(git.review.disk_text, "working\n");
+
+        // Pressing `r` from the Source Control sidebar refreshes the same way.
+        app.set_focus(Focus::Explorer);
+        app.ui
+            .layout_state
+            .set_sidebar_view(SidebarView::SourceControl);
+        let _ = render_text(&mut app, 140, 40);
+        press(&mut app, KeyCode::Char('r'), KeyModifiers::NONE);
+        let git = app.diff_view.as_ref().unwrap().git.as_ref().unwrap();
+        assert_eq!((git.old_label, git.new_label), ("Index", "Working Tree"));
+        assert_eq!(git.group, ScmGroup::Changes);
+
+        // Staging the remaining change migrates the path to the Staged group;
+        // the diff follows it to HEAD -> Index.
+        {
+            let repo = kurode_review::ScmRepository::open(temp.path()).unwrap();
+            repo.stage(&[PathBuf::from("notes.txt")]).unwrap();
+        }
+        app.refresh_scm_status();
+        let git = app.diff_view.as_ref().unwrap().git.as_ref().unwrap();
+        assert_eq!((git.old_label, git.new_label), ("HEAD", "Index"));
+        assert_eq!(git.group, ScmGroup::Staged);
+        assert_eq!(git.review.disk_text, "working\n");
+
+        // Committing leaves a clean status and closes the stale diff.
+        {
+            let repo = kurode_review::ScmRepository::open(temp.path()).unwrap();
+            repo.commit("commit changes").unwrap();
+        }
+        app.refresh_scm_status();
+        assert_eq!(app.scm_status.as_ref().unwrap().change_count(), 0);
+        assert!(app.diff_view.is_none());
+    }
+
+    #[test]
+    fn git_diff_refresh_closes_when_group_match_is_ambiguous() {
+        let temp = tempfile::tempdir().unwrap();
+        let notes = temp.path().join("notes.txt");
+        init_test_repo(temp.path(), &[("notes.txt", "base\n")]);
+        fs::write(&notes, "changed\n").unwrap();
+        let (mut app, _rx) = new_app(temp.path(), Config::default(), (140, 40));
+        app.refresh_scm_status();
+        let index = app
+            .scm_status
+            .as_ref()
+            .unwrap()
+            .grouped_entries()
+            .iter()
+            .position(|entry| entry.group == ScmGroup::Changes)
+            .unwrap();
+        app.open_scm_diff(index);
+        assert!(app.git_diff_active());
+        let change = kurode_review::ScmFileChange {
+            path: PathBuf::from("notes.txt"),
+            status: kurode_review::ScmChangeKind::Modified,
+        };
+        app.scm_status = Some(ScmStatus {
+            staged: vec![change.clone()],
+            conflicted: vec![change],
+            ..Default::default()
+        });
+        app.refresh_git_diff_view();
+        assert!(app.diff_view.is_none());
+    }
+
+    #[test]
+    fn scm_paths_use_repository_root_when_workspace_is_a_subdirectory() {
+        let temp = tempfile::tempdir().unwrap();
+        let repo_root = temp.path();
+        init_test_repo(repo_root, &[("workspace/src/main.rs", "fn main() {}\n")]);
+        let workspace = repo_root.join("workspace");
+        let main = workspace.join("src/main.rs");
+        fs::write(&main, "fn main() { println!(\"hi\"); }\n").unwrap();
+
+        let (mut app, _rx) = new_app(&workspace, Config::default(), (140, 40));
+        app.refresh_scm_status();
+        assert_eq!(
+            kurode_review::normalize_path_key(app.scm.as_ref().unwrap().root()),
+            kurode_review::normalize_path_key(repo_root)
+        );
+        let entries = app.scm_status.as_ref().unwrap().grouped_entries();
+        let (index, entry_path) = entries
+            .iter()
+            .enumerate()
+            .find(|(_, entry)| entry.group == ScmGroup::Changes)
+            .map(|(index, entry)| (index, entry.change.path.clone()))
+            .expect("workspace file change");
+        assert_eq!(entry_path, PathBuf::from("workspace/src/main.rs"));
+
+        app.open_scm_diff(index);
+        let git = app.diff_view.as_ref().unwrap().git.as_ref().unwrap();
+        assert_eq!(
+            kurode_review::normalize_path_key(&git.open_path),
+            kurode_review::normalize_path_key(&main)
+        );
+        assert_eq!(git.review.path, git.open_path);
+        assert_eq!((git.old_label, git.new_label), ("Index", "Working Tree"));
+
+        fs::write(&main, "fn main() { let x = 2; }\n").unwrap();
+        app.refresh_scm_status();
+        let git = app.diff_view.as_ref().unwrap().git.as_ref().unwrap();
+        assert_eq!(
+            kurode_review::normalize_path_key(&git.open_path),
+            kurode_review::normalize_path_key(&main)
+        );
+        assert!(git.review.disk_text.contains("let x = 2"));
+
+        // Open-file keyboard action resolves the worktree path exactly once.
+        press(&mut app, KeyCode::Char('o'), KeyModifiers::NONE);
+        assert!(app.diff_view.is_none());
+        let opened = app
+            .active_tab()
+            .unwrap()
+            .document
+            .path()
+            .unwrap()
+            .to_path_buf();
+        assert_eq!(
+            kurode_review::normalize_path_key(&opened),
+            kurode_review::normalize_path_key(&main)
+        );
+
+        app.open_scm_diff(index);
+        app.scm_open_entry(index);
+        let opened = app
+            .active_tab()
+            .unwrap()
+            .document
+            .path()
+            .unwrap()
+            .to_path_buf();
+        assert_eq!(
+            kurode_review::normalize_path_key(&opened),
+            kurode_review::normalize_path_key(&main)
+        );
+        assert_eq!(app.focus, Focus::Editor);
+    }
+
+    #[test]
+    fn scm_binary_and_status_errors_close_stale_diffs_and_clear_status() {
+        let temp = tempfile::tempdir().unwrap();
+        let text = temp.path().join("text.txt");
+        init_test_repo(temp.path(), &[("text.txt", "old\n")]);
+        fs::write(&text, "new\n").unwrap();
+
+        let (mut app, _rx) = new_app(temp.path(), Config::default(), (140, 40));
+        app.refresh_scm_status();
+        let changes_index = app
+            .scm_status
+            .as_ref()
+            .unwrap()
+            .grouped_entries()
+            .iter()
+            .position(|entry| entry.group == ScmGroup::Changes)
+            .unwrap();
+        app.open_scm_diff(changes_index);
+        assert!(app.git_diff_active());
+
+        // Opening a binary entry must close the previous Git diff instead of
+        // silently keeping its content.
+        fs::write(temp.path().join("bin.dat"), [0_u8, 1, 2, 3]).unwrap();
+        app.refresh_scm_status();
+        let bin_index = app
+            .scm_status
+            .as_ref()
+            .unwrap()
+            .grouped_entries()
+            .iter()
+            .position(|entry| entry.change.path.as_path() == Path::new("bin.dat"))
+            .expect("binary untracked entry");
+        app.open_scm_diff(bin_index);
+        assert!(app.diff_view.is_none());
+        assert!(
+            app.toast
+                .as_ref()
+                .is_some_and(|toast| toast.message.contains("Binary")),
+            "{:?}",
+            app.toast
+        );
+        assert!(
+            app.output_log
+                .iter()
+                .any(|entry| entry.level == LogLevel::Warn && entry.message.contains("Binary"))
+        );
+
+        // A refresh whose file_diff fails (binary/non-text) closes the old diff.
+        app.open_scm_diff(changes_index);
+        assert!(app.git_diff_active());
+        fs::write(&text, [0_u8, 9, 8, 7]).unwrap();
+        app.refresh_scm_status();
+        assert!(app.diff_view.is_none());
+        assert!(
+            app.toast
+                .as_ref()
+                .is_some_and(|toast| toast.message.contains("Binary")),
+            "{:?}",
+            app.toast
+        );
+
+        // A status error clears the stale list/selection and blocks SCM actions.
+        fs::write(&text, "recovered\n").unwrap();
+        app.refresh_scm_status();
+        let changes_index = app
+            .scm_status
+            .as_ref()
+            .unwrap()
+            .grouped_entries()
+            .iter()
+            .position(|entry| entry.group == ScmGroup::Changes)
+            .unwrap();
+        app.open_scm_diff(changes_index);
+        assert!(app.git_diff_active());
+        app.scm_selected = 1;
+        let root = app.scm.as_ref().unwrap().root().to_path_buf();
+        app.apply_scm_status_result(Some(root), Err("status failed".to_owned()));
+        assert!(app.scm_status.is_none());
+        assert_eq!(app.scm_selected, 0);
+        assert_eq!(app.scm_error.as_deref(), Some("status failed"));
+        assert!(app.diff_view.is_none());
+
+        app.scm_selected = 0;
+        app.set_focus(Focus::Explorer);
+        app.ui
+            .layout_state
+            .set_sidebar_view(SidebarView::SourceControl);
+        press(&mut app, KeyCode::Char(' '), KeyModifiers::NONE);
+        assert!(app.scm_status.is_none());
+        press(&mut app, KeyCode::Char('r'), KeyModifiers::NONE);
+        assert!(app.scm_status.is_some());
+        assert!(app.scm_error.is_none());
+    }
+
+    #[test]
+    fn deleted_file_diff_open_button_and_o_preserve_diff() {
+        let temp = tempfile::tempdir().unwrap();
+        init_test_repo(
+            temp.path(),
+            &[("keep.txt", "keep\n"), ("gone.txt", "removed line\n")],
+        );
+        fs::remove_file(temp.path().join("gone.txt")).unwrap();
+        let (mut app, _rx) = new_app(temp.path(), Config::default(), (140, 40));
+        app.refresh_scm_status();
+        let index = app
+            .scm_status
+            .as_ref()
+            .unwrap()
+            .grouped_entries()
+            .iter()
+            .position(|entry| entry.change.path.as_path() == Path::new("gone.txt"))
+            .expect("deleted entry");
+        app.open_scm_diff(index);
+        let git = app.diff_view.as_ref().unwrap().git.as_ref().unwrap();
+        assert_eq!((git.old_label, git.new_label), ("Index", "Working Tree"));
+        assert!(!git.review.hunks.is_empty());
+
+        press(&mut app, KeyCode::Char('o'), KeyModifiers::NONE);
+        assert!(app.diff_view.is_some());
+        assert!(
+            app.toast
+                .as_ref()
+                .is_some_and(|toast| toast.message.contains("File no longer exists")),
+            "{:?}",
+            app.toast
+        );
+
+        let _ = render_text(&mut app, 140, 40);
+        click_hit(&mut app, HitTarget::DiffOpenFile);
+        assert!(app.diff_view.is_some());
+        assert!(
+            app.toast
+                .as_ref()
+                .is_some_and(|toast| toast.message.contains("File no longer exists")),
+            "{:?}",
+            app.toast
+        );
+        let git = app.diff_view.as_ref().unwrap().git.as_ref().unwrap();
+        assert_eq!((git.old_label, git.new_label), ("Index", "Working Tree"));
+    }
+
+    #[test]
+    fn git_diff_toggle_stage_button_follows_group_and_round_trips() {
+        let temp = tempfile::tempdir().unwrap();
+        let notes = temp.path().join("notes.txt");
+        init_test_repo(temp.path(), &[("notes.txt", "base\n")]);
+        fs::write(&notes, "working\n").unwrap();
+        let disk_before = fs::read_to_string(&notes).unwrap();
+
+        let (mut app, _rx) = new_app(temp.path(), Config::default(), (140, 40));
+        app.refresh_scm_status();
+        let changes_index = app
+            .scm_status
+            .as_ref()
+            .unwrap()
+            .grouped_entries()
+            .iter()
+            .position(|entry| entry.group == ScmGroup::Changes)
+            .expect("unstaged entry");
+        app.open_scm_diff(changes_index);
+        assert!(app.git_diff_active());
+        let git = app.diff_view.as_ref().unwrap().git.as_ref().unwrap();
+        assert_eq!(git.group, ScmGroup::Changes);
+        assert_eq!((git.old_label, git.new_label), ("Index", "Working Tree"));
+
+        let _ = render_text(&mut app, 140, 40);
+        click_hit(&mut app, HitTarget::DiffToggleStage);
+        let status = app.scm_status.as_ref().unwrap();
+        assert_eq!(status.staged.len(), 1);
+        assert_eq!(status.staged[0].path, PathBuf::from("notes.txt"));
+        assert!(status.unstaged.is_empty());
+        let git = app.diff_view.as_ref().unwrap().git.as_ref().unwrap();
+        assert_eq!(git.group, ScmGroup::Staged);
+        assert_eq!((git.old_label, git.new_label), ("HEAD", "Index"));
+        assert_eq!(git.review.disk_text, "working\n");
+        assert_eq!(fs::read_to_string(&notes).unwrap(), disk_before);
+        assert!(
+            app.output_log
+                .iter()
+                .any(|entry| entry.source == "Git" && entry.message.contains("Staged"))
+        );
+
+        let _ = render_text(&mut app, 140, 40);
+        click_hit(&mut app, HitTarget::DiffToggleStage);
+        let status = app.scm_status.as_ref().unwrap();
+        assert!(status.staged.is_empty());
+        assert_eq!(status.unstaged.len(), 1);
+        assert_eq!(status.unstaged[0].path, PathBuf::from("notes.txt"));
+        let git = app.diff_view.as_ref().unwrap().git.as_ref().unwrap();
+        assert_eq!(git.group, ScmGroup::Changes);
+        assert_eq!((git.old_label, git.new_label), ("Index", "Working Tree"));
+        assert_eq!(git.review.disk_text, "working\n");
+        assert_eq!(fs::read_to_string(&notes).unwrap(), disk_before);
+        assert!(
+            app.output_log
+                .iter()
+                .any(|entry| entry.source == "Git" && entry.message.contains("Unstaged"))
+        );
+    }
+
+    #[test]
+    fn git_diff_s_key_stages_only_in_git_diff_editor_focus() {
+        let temp = tempfile::tempdir().unwrap();
+        let notes = temp.path().join("notes.txt");
+        init_test_repo(temp.path(), &[("notes.txt", "base\n")]);
+        fs::write(&notes, "working\n").unwrap();
+        let disk_before = fs::read_to_string(&notes).unwrap();
+
+        let (mut app, _rx) = new_app(temp.path(), Config::default(), (140, 40));
+        app.refresh_scm_status();
+        let changes_index = app
+            .scm_status
+            .as_ref()
+            .unwrap()
+            .grouped_entries()
+            .iter()
+            .position(|entry| entry.group == ScmGroup::Changes)
+            .expect("unstaged entry");
+        app.open_scm_diff(changes_index);
+        assert_eq!(app.focus, Focus::Editor);
+        assert!(app.git_diff_active());
+
+        press(&mut app, KeyCode::Char('s'), KeyModifiers::NONE);
+        let status = app.scm_status.as_ref().unwrap();
+        assert_eq!(status.staged.len(), 1);
+        assert!(status.unstaged.is_empty());
+        let git = app.diff_view.as_ref().unwrap().git.as_ref().unwrap();
+        assert_eq!(git.group, ScmGroup::Staged);
+        assert_eq!((git.old_label, git.new_label), ("HEAD", "Index"));
+        assert_eq!(fs::read_to_string(&notes).unwrap(), disk_before);
+
+        press(&mut app, KeyCode::Char('s'), KeyModifiers::NONE);
+        let status = app.scm_status.as_ref().unwrap();
+        assert!(status.staged.is_empty());
+        assert_eq!(status.unstaged.len(), 1);
+        let git = app.diff_view.as_ref().unwrap().git.as_ref().unwrap();
+        assert_eq!(git.group, ScmGroup::Changes);
+        assert_eq!((git.old_label, git.new_label), ("Index", "Working Tree"));
+        assert_eq!(fs::read_to_string(&notes).unwrap(), disk_before);
+
+        // SCM keyboard `s` still stages the selected list entry.
+        app.set_focus(Focus::Explorer);
+        app.ui
+            .layout_state
+            .set_sidebar_view(SidebarView::SourceControl);
+        let _ = render_text(&mut app, 140, 40);
+        press(&mut app, KeyCode::Char('s'), KeyModifiers::NONE);
+        assert_eq!(app.scm_status.as_ref().unwrap().staged.len(), 1);
+        assert!(app.scm_status.as_ref().unwrap().unstaged.is_empty());
+    }
+
+    #[test]
+    fn plain_editor_and_review_diff_s_do_not_stage_files() {
+        let temp = tempfile::tempdir().unwrap();
+        let notes = temp.path().join("notes.txt");
+        init_test_repo(temp.path(), &[("notes.txt", "base\n")]);
+        fs::write(&notes, "working\n").unwrap();
+        let disk_before = fs::read_to_string(&notes).unwrap();
+
+        let (mut app, _rx) = new_app(temp.path(), Config::default(), (140, 40));
+        app.refresh_scm_status();
+        app.open_file(&notes);
+        assert_eq!(app.focus, Focus::Editor);
+        let before = app.tabs[0].document.text();
+        press(&mut app, KeyCode::Char('s'), KeyModifiers::NONE);
+        let after = app.tabs[0].document.text();
+        assert_ne!(after, before, "plain editor `s` must still insert text");
+        assert_eq!(after.len(), before.len() + 1);
+        assert!(after.contains('s'));
+        let status = app.scm_status.as_ref().unwrap();
+        assert!(status.staged.is_empty());
+        assert_eq!(status.unstaged.len(), 1);
+        assert_eq!(fs::read_to_string(&notes).unwrap(), disk_before);
+
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("main.rs");
+        init_test_repo(temp.path(), &[("main.rs", "fn main() {\n    old();\n}\n")]);
+        fs::write(&path, "fn main() {\n    new();\n}\n").unwrap();
+        let disk_before = fs::read_to_string(&path).unwrap();
+        let (mut app, _rx) = new_app(temp.path(), review_config(ReviewMode::Passive), (140, 40));
+        app.open_file(&path);
+        app.handle_review_event(ReviewEvent::FilesChanged(vec![path.clone()]));
+        press(&mut app, KeyCode::Char('d'), KeyModifiers::ALT);
+        assert!(app.diff_view.is_some());
+        assert!(app.diff_view.as_ref().unwrap().git.is_none());
+        app.refresh_scm_status();
+        assert_eq!(app.focus, Focus::Editor);
+        let staged_before = app.scm_status.as_ref().unwrap().staged.len();
+        let unstaged_before = app.scm_status.as_ref().unwrap().unstaged.len();
+        press(&mut app, KeyCode::Char('s'), KeyModifiers::NONE);
+        let status = app.scm_status.as_ref().unwrap();
+        assert_eq!(status.staged.len(), staged_before);
+        assert_eq!(status.unstaged.len(), unstaged_before);
+        assert_eq!(unstaged_before, 1);
+        assert_eq!(fs::read_to_string(&path).unwrap(), disk_before);
+        assert!(app.diff_view.is_some());
+    }
+
+    #[test]
+    fn git_diff_toggle_stage_warns_when_entry_or_repo_is_missing() {
+        let temp = tempfile::tempdir().unwrap();
+        let notes = temp.path().join("notes.txt");
+        init_test_repo(temp.path(), &[("notes.txt", "base\n")]);
+        fs::write(&notes, "working\n").unwrap();
+        let disk_before = fs::read_to_string(&notes).unwrap();
+
+        let (mut app, _rx) = new_app(temp.path(), Config::default(), (140, 40));
+        app.refresh_scm_status();
+        let changes_index = app
+            .scm_status
+            .as_ref()
+            .unwrap()
+            .grouped_entries()
+            .iter()
+            .position(|entry| entry.group == ScmGroup::Changes)
+            .expect("unstaged entry");
+        app.open_scm_diff(changes_index);
+        assert!(app.git_diff_active());
+
+        app.scm_status = Some(ScmStatus::default());
+        app.toast = None;
+        let _ = render_text(&mut app, 140, 40);
+        click_hit(&mut app, HitTarget::DiffToggleStage);
+        assert!(app.git_diff_active());
+        assert!(
+            app.toast.as_ref().is_some_and(|toast| {
+                toast.level == ToastLevel::Warn && toast.message.contains("press r to refresh")
+            }),
+            "{:?}",
+            app.toast
+        );
+        assert_eq!(fs::read_to_string(&notes).unwrap(), disk_before);
+        {
+            let repo = kurode_review::ScmRepository::open(temp.path()).unwrap();
+            let status = repo.status().unwrap();
+            assert!(status.staged.is_empty());
+            assert_eq!(status.unstaged.len(), 1);
+            assert_eq!(status.unstaged[0].path, PathBuf::from("notes.txt"));
+        }
+
+        app.scm_error = Some("status failed".to_owned());
+        app.toast = None;
+        app.toggle_git_diff_stage();
+        assert!(
+            app.toast.as_ref().is_some_and(|toast| {
+                toast.level == ToastLevel::Warn && toast.message.contains("press r to refresh")
+            }),
+            "{:?}",
+            app.toast
+        );
+        assert_eq!(fs::read_to_string(&notes).unwrap(), disk_before);
+
+        app.scm_error = None;
+        app.scm = None;
+        app.toast = None;
+        app.toggle_git_diff_stage();
+        assert!(
+            app.toast.as_ref().is_some_and(|toast| {
+                toast.level == ToastLevel::Warn && toast.message.contains("No Git repository")
+            }),
+            "{:?}",
+            app.toast
+        );
+        assert!(app.git_diff_active());
+        assert_eq!(fs::read_to_string(&notes).unwrap(), disk_before);
+    }
+
+    #[test]
+    fn clicking_other_split_with_diff_open_does_not_migrate_diff() {
+        let temp = workspace_fixture();
+        let main = temp.path().join("src/main.rs");
+        let (mut app, _rx) = new_app(temp.path(), review_config(ReviewMode::Passive), (160, 48));
+        app.open_file(&main);
+        fs::write(&main, "fn main() {\n    let x = 1;\n}\n").unwrap();
+        app.handle_review_event(ReviewEvent::FilesChanged(vec![main.clone()]));
+        press(&mut app, KeyCode::Char('d'), KeyModifiers::ALT);
+        assert!(app.diff_view.is_some());
+        press(&mut app, KeyCode::Char('\\'), KeyModifiers::CONTROL);
+        assert_eq!(app.active_group_index(), 1);
+        let diff_path = app.diff_view.as_ref().unwrap().path.clone();
+
+        let _ = render_text(&mut app, 160, 48);
+        let layout = app.ui.last_layout.unwrap();
+        let x = layout.editor_content.x + 2;
+        let y = layout.editor_content.y + 1;
+        assert_eq!(
+            app.ui.hits.hit(x, y),
+            Some(&HitTarget::EditorContent),
+            "primary editor content must be clickable"
+        );
+        send_mouse(
+            &mut app,
+            MouseEventKind::Down(MouseButton::Left),
+            x,
+            y,
+            KeyModifiers::NONE,
+        );
+        send_mouse(
+            &mut app,
+            MouseEventKind::Up(MouseButton::Left),
+            x,
+            y,
+            KeyModifiers::NONE,
+        );
+        assert_eq!(app.active_group_index(), 1);
+        assert_eq!(app.diff_view.as_ref().unwrap().path, diff_path);
+    }
+
+    #[test]
+    fn scm_paging_uses_the_actual_list_viewport() {
+        let temp = tempfile::tempdir().unwrap();
+        init_test_repo(temp.path(), &[("base.txt", "base\n")]);
+        for index in 0..40 {
+            fs::write(temp.path().join(format!("u{index:02}.txt")), "x\n").unwrap();
+        }
+        let (mut app, _rx) = new_app(temp.path(), Config::default(), (140, 30));
+        app.refresh_scm_status();
+        app.set_focus(Focus::Explorer);
+        app.ui
+            .layout_state
+            .set_sidebar_view(SidebarView::SourceControl);
+        let _ = render_text(&mut app, 140, 30);
+        let layout = app.ui.last_layout.unwrap();
+        let height = layout.sidebar_entries.height as usize;
+        let sections = 1usize; // only Untracked is non-empty
+        let expected_page = height
+            .saturating_sub(4)
+            .max(1)
+            .saturating_sub(sections)
+            .max(1);
+        assert!(expected_page < height.max(5));
+        assert_eq!(app.scm_status.as_ref().unwrap().change_count(), 40);
+        app.scm_selected = 0;
+        press(&mut app, KeyCode::PageDown, KeyModifiers::NONE);
+        assert_eq!(app.scm_selected, expected_page);
+        press(&mut app, KeyCode::PageUp, KeyModifiers::NONE);
+        assert_eq!(app.scm_selected, 0);
+    }
+
+    #[test]
+    fn panel_terminal_spawn_failure_is_logged_once_per_explicit_retry() {
+        let temp = workspace_fixture();
+        let mut config = shell_only_config();
+        config.terminal.presets[0].cmd = "kurode-definitely-missing-shell".to_owned();
+        let (mut app, _rx) = new_app(temp.path(), config, (140, 40));
+        app.ui.layout_state.set_bottom_panel_open(true);
+        app.ui
+            .layout_state
+            .set_bottom_panel_tab(BottomPanelTab::Terminal);
+        let failure_count = |app: &App| {
+            app.output_log
+                .iter()
+                .filter(|entry| entry.message.contains("Failed to start terminal"))
+                .count()
+        };
+        let _ = render_text(&mut app, 140, 40);
+        assert_eq!(failure_count(&app), 1);
+        assert!(app.panel_terminal.is_none());
+        assert!(app.panel_terminal_spawn_failed);
+
+        // Subsequent automatic renders do not retry or spam the log.
+        let _ = render_text(&mut app, 140, 40);
+        let _ = render_text(&mut app, 140, 40);
+        assert_eq!(failure_count(&app), 1);
+        assert!(app.panel_terminal_spawn_failed);
+
+        // An explicit Terminal-tab selection retries once.
+        let _ = render_text(&mut app, 140, 40);
+        click_hit(
+            &mut app,
+            HitTarget::BottomPanelTab {
+                tab: BottomPanelTab::Terminal,
+            },
+        );
+        assert_eq!(failure_count(&app), 2);
+        assert!(app.panel_terminal_spawn_failed);
+        let _ = render_text(&mut app, 140, 40);
+        assert_eq!(failure_count(&app), 2);
+
+        // Clicking the failed terminal content retries and focuses it; Enter
+        // then retries again while automatic renders still stay quiet.
+        let _ = render_text(&mut app, 140, 40);
+        click_hit(&mut app, HitTarget::BottomPanelContent);
+        assert_eq!(failure_count(&app), 3);
+        assert!(app.panel_terminal_focused);
+        press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+        assert_eq!(failure_count(&app), 4);
+        let _ = render_text(&mut app, 140, 40);
+        let _ = render_text(&mut app, 140, 40);
+        assert_eq!(failure_count(&app), 4);
+    }
+
+    #[test]
+    fn automatic_scm_refresh_is_async_and_discards_stale_generations() {
+        let temp = tempfile::tempdir().unwrap();
+        let notes = temp.path().join("notes.txt");
+        init_test_repo(temp.path(), &[("notes.txt", "base\n")]);
+        fs::write(&notes, "changed\n").unwrap();
+
+        let (mut app, _term_rx, _review_rx, _review_tx, mut scm_rx) =
+            new_app_with_review(temp.path(), Config::default(), (140, 40));
+        assert!(app.scm.is_none());
+        assert!(app.scm_status.is_none());
+        wait_for_scm_event(&mut app, &mut scm_rx, "startup");
+        assert!(app.scm.is_some());
+        assert_eq!(app.scm_status.as_ref().unwrap().unstaged.len(), 1);
+        assert!(app.scm_inflight.is_none());
+
+        // Save schedules an async refresh without blocking the UI; a second
+        // schedule while one is in flight coalesces via the again flag.
+        app.open_file(&notes);
+        press(&mut app, KeyCode::Char('!'), KeyModifiers::NONE);
+        press(&mut app, KeyCode::Char('s'), KeyModifiers::CONTROL);
+        assert!(app.scm_inflight.is_some());
+        let save_generation_before = app.scm_generation;
+        app.schedule_scm_refresh();
+        assert!(app.scm_refresh_again);
+        wait_for_scm_event(&mut app, &mut scm_rx, "save");
+        assert!(!app.scm_refresh_again);
+        assert!(app.scm_generation > save_generation_before);
+        if app.scm_inflight.is_some() {
+            wait_for_scm_event(&mut app, &mut scm_rx, "coalesced save");
+        }
+        assert!(app.scm_inflight.is_none());
+        assert!(app.scm_status.is_some());
+
+        // FilesChanged triggers another async refresh.
+        let generation_before = app.scm_generation;
+        fs::write(&notes, "third\n").unwrap();
+        app.handle_review_event(ReviewEvent::FilesChanged(vec![notes.clone()]));
+        assert!(app.scm_generation > generation_before);
+        assert!(app.scm_inflight.is_some());
+        wait_for_scm_event(&mut app, &mut scm_rx, "files changed");
+        assert!(app.scm_inflight.is_none());
+        assert!(app.scm_status.is_some());
+
+        // GitStatus also triggers an async SCM refresh.
+        let generation_before = app.scm_generation;
+        let status = kurode_review::compute_git_status(temp.path());
+        app.handle_review_event(ReviewEvent::GitStatus(status));
+        assert!(app.scm_generation > generation_before);
+        assert!(app.scm_inflight.is_some());
+        wait_for_scm_event(&mut app, &mut scm_rx, "git status");
+        assert!(app.scm_inflight.is_none());
+
+        // A stale generation event is ignored.
+        let current_status = app.scm_status.clone();
+        let stale_generation = app.scm_generation.wrapping_sub(1);
+        let root = app.scm.as_ref().unwrap().root().to_path_buf();
+        app.handle_scm_event(ScmEvent::StatusReady {
+            generation: stale_generation,
+            repo_root: Some(root),
+            result: Ok(ScmStatus::default()),
+        });
+        assert_eq!(app.scm_status, current_status);
+    }
+
+    // ------------------------------------------------------------------
+    // Slice 2: LSP formatting, symbols, references and navigation
+    // ------------------------------------------------------------------
+
+    fn slice2_workspace() -> tempfile::TempDir {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        fs::create_dir_all(root.join("src")).unwrap();
+        fs::write(root.join("Cargo.toml"), "[package]\nname = \"demo\"\n").unwrap();
+        fs::write(
+            root.join("src/main.rs"),
+            "let x=1;\nfn main() {\n    let s = \"😀\"; inner();\n}\nfn helper() {}\n",
+        )
+        .unwrap();
+        fs::write(
+            root.join("src/other.rs"),
+            "// header\nstruct Thing;\npub fn target() {}\n",
+        )
+        .unwrap();
+        temp
+    }
+
+    fn install_slice2_mock_lsp(app: &mut App, root: &Path) -> Arc<Mutex<Vec<Value>>> {
+        use kurode_lsp::mock::response;
+
+        let main_uri = kurode_lsp::path_to_file_uri(&root.join("src/main.rs"));
+        let other_uri = kurode_lsp::path_to_file_uri(&root.join("src/other.rs"));
+        let log: Arc<Mutex<Vec<Value>>> = Arc::new(Mutex::new(Vec::new()));
+        let handler_log = log.clone();
+        app.register_mock_lsp(
+            "mock-lsp",
+            Arc::new(move |conn: kurode_lsp::MockServerConn| {
+                while let Some(message) = conn.recv() {
+                    if let Ok(mut guard) = handler_log.lock() {
+                        guard.push(message.clone());
+                    }
+                    let method = message
+                        .get("method")
+                        .and_then(Value::as_str)
+                        .unwrap_or_default();
+                    let id = message.get("id").cloned();
+                    let position_line = message
+                        .pointer("/params/position/line")
+                        .and_then(Value::as_u64)
+                        .unwrap_or(0);
+                    let respond = |result: Value| {
+                        if let Some(id) = id.clone() {
+                            conn.send(response(id, result));
+                        }
+                    };
+                    match method {
+                        "initialize" => respond(json!({
+                            "capabilities": {
+                                "textDocumentSync": 1,
+                                "definitionProvider": true,
+                                "declarationProvider": true,
+                                "implementationProvider": true,
+                                "typeDefinitionProvider": true,
+                                "documentSymbolProvider": true,
+                                "workspaceSymbolProvider": true,
+                                "referencesProvider": true,
+                                "documentFormattingProvider": true,
+                                "documentRangeFormattingProvider": true
+                            }
+                        })),
+                        "textDocument/documentSymbol" => respond(json!([
+                            {
+                                "name": "main",
+                                "kind": 12,
+                                "range": {
+                                    "start": {"line": 1, "character": 0},
+                                    "end": {"line": 3, "character": 1}
+                                },
+                                "selectionRange": {
+                                    "start": {"line": 1, "character": 3},
+                                    "end": {"line": 1, "character": 7}
+                                },
+                                "children": [{
+                                    "name": "inner",
+                                    "kind": 12,
+                                    "detail": "local fn",
+                                    "range": {
+                                        "start": {"line": 2, "character": 4},
+                                        "end": {"line": 2, "character": 25}
+                                    },
+                                    "selectionRange": {
+                                        "start": {"line": 2, "character": 18},
+                                        "end": {"line": 2, "character": 23}
+                                    }
+                                }]
+                            },
+                            {
+                                "name": "helper",
+                                "kind": 12,
+                                "range": {
+                                    "start": {"line": 4, "character": 0},
+                                    "end": {"line": 4, "character": 15}
+                                },
+                                "selectionRange": {
+                                    "start": {"line": 4, "character": 3},
+                                    "end": {"line": 4, "character": 9}
+                                }
+                            }
+                        ])),
+                        "workspace/symbol" => respond(json!([
+                            {
+                                "name": "alpha",
+                                "kind": 12,
+                                "containerName": "mod_a",
+                                "location": {
+                                    "uri": other_uri.clone(),
+                                    "range": {
+                                        "start": {"line": 2, "character": 7},
+                                        "end": {"line": 2, "character": 13}
+                                    }
+                                }
+                            },
+                            {
+                                "name": "beta",
+                                "kind": 5,
+                                "location": {
+                                    "uri": main_uri.clone(),
+                                    "range": {
+                                        "start": {"line": 4, "character": 3},
+                                        "end": {"line": 4, "character": 9}
+                                    }
+                                }
+                            }
+                        ])),
+                        "textDocument/references" => {
+                            if position_line == 0 {
+                                respond(json!([]));
+                            } else {
+                                respond(json!([
+                                    {
+                                        "uri": other_uri.clone(),
+                                        "range": {
+                                            "start": {"line": 2, "character": 7},
+                                            "end": {"line": 2, "character": 13}
+                                        }
+                                    },
+                                    {
+                                        "uri": other_uri.clone(),
+                                        "range": {
+                                            "start": {"line": 2, "character": 7},
+                                            "end": {"line": 2, "character": 13}
+                                        }
+                                    },
+                                    {
+                                        "uri": main_uri.clone(),
+                                        "range": {
+                                            "start": {"line": 4, "character": 3},
+                                            "end": {"line": 4, "character": 9}
+                                        }
+                                    }
+                                ]));
+                            }
+                        }
+                        "textDocument/declaration" => {
+                            if position_line == 0 {
+                                respond(Value::Null);
+                            } else {
+                                respond(json!({
+                                    "uri": other_uri.clone(),
+                                    "range": {
+                                        "start": {"line": 2, "character": 7},
+                                        "end": {"line": 2, "character": 13}
+                                    }
+                                }));
+                            }
+                        }
+                        "textDocument/implementation" => {
+                            if position_line == 0 {
+                                respond(Value::Null);
+                            } else {
+                                respond(json!([{
+                                    "targetUri": other_uri.clone(),
+                                    "targetRange": {
+                                        "start": {"line": 1, "character": 0},
+                                        "end": {"line": 1, "character": 13}
+                                    },
+                                    "targetSelectionRange": {
+                                        "start": {"line": 1, "character": 7},
+                                        "end": {"line": 1, "character": 12}
+                                    }
+                                }]));
+                            }
+                        }
+                        "textDocument/typeDefinition" => {
+                            if position_line == 0 {
+                                respond(Value::Null);
+                            } else {
+                                respond(json!({
+                                    "uri": other_uri.clone(),
+                                    "range": {
+                                        "start": {"line": 0, "character": 3},
+                                        "end": {"line": 0, "character": 7}
+                                    }
+                                }));
+                            }
+                        }
+                        "textDocument/formatting" => respond(json!([
+                            {
+                                "range": {
+                                    "start": {"line": 0, "character": 0},
+                                    "end": {"line": 0, "character": 8}
+                                },
+                                "newText": "let x = 1;"
+                            }
+                        ])),
+                        "textDocument/rangeFormatting" => respond(json!([
+                            {
+                                "range": {
+                                    "start": {"line": 2, "character": 18},
+                                    "end": {"line": 2, "character": 23}
+                                },
+                                "newText": "RANGED"
+                            }
+                        ])),
+                        "shutdown" => respond(Value::Null),
+                        "exit" => return,
+                        _ => {}
+                    }
+                }
+            }),
+        );
+        log
+    }
+
+    fn assert_toast(app: &App, needle: &str) {
+        assert!(
+            app.toast
+                .as_ref()
+                .is_some_and(|toast| toast.message.contains(needle)),
+            "expected toast containing {needle:?}, got {:?}",
+            app.toast
+        );
+    }
+
+    fn open_slice2_main(
+        root: &Path,
+        config: Config,
+        config_dir: &Path,
+    ) -> (
+        App,
+        mpsc::UnboundedReceiver<LspEvent>,
+        Arc<Mutex<Vec<Value>>>,
+    ) {
+        let (mut app, _term_rx, mut lsp_rx) =
+            new_app_m4(root, config, mock_rust_languages(), config_dir, (150, 42));
+        let log = install_slice2_mock_lsp(&mut app, root);
+        let main_path = root.join("src/main.rs");
+        app.open_file(&main_path);
+        pump_lsp_until(&mut app, &mut lsp_rx, |app| {
+            app.lsp
+                .status_for_path(&main_path)
+                .is_some_and(|status| status.state == LspServerState::Ready)
+        });
+        (app, lsp_rx, log)
+    }
+
+    #[test]
+    fn slice2_document_symbols_popup_filters_nested_symbols_and_jumps_utf16() {
+        let temp = slice2_workspace();
+        let root = temp.path().to_path_buf();
+        let config_dir = default_test_config_dir(&root);
+        let (mut app, mut lsp_rx, log) = open_slice2_main(&root, shell_only_config(), &config_dir);
+        let main_path = root.join("src/main.rs");
+
+        press(
+            &mut app,
+            KeyCode::Char('o'),
+            KeyModifiers::CONTROL | KeyModifiers::SHIFT,
+        );
+        assert_eq!(
+            app.palette.as_ref().map(|palette| palette.mode),
+            Some(PaletteMode::DocumentSymbols)
+        );
+        pump_lsp_until(&mut app, &mut lsp_rx, |app| {
+            app.palette.as_ref().is_some_and(|palette| {
+                palette.mode == PaletteMode::DocumentSymbols && palette.items.len() == 3
+            })
+        });
+        {
+            let palette = app.palette.as_ref().unwrap();
+            let labels: Vec<&str> = palette
+                .items
+                .iter()
+                .map(|item| item.label.as_str())
+                .collect();
+            assert!(labels.contains(&"main"), "{labels:?}");
+            assert!(labels.contains(&"  inner"), "nested indent: {labels:?}");
+            assert!(labels.contains(&"helper"), "{labels:?}");
+            let inner = palette
+                .items
+                .iter()
+                .find(|item| item.label == "  inner")
+                .unwrap();
+            assert!(inner.hint.contains("local fn"), "{}", inner.hint);
+            assert!(inner.icon.contains('ƒ'), "{}", inner.icon);
+        }
+        let rendered = render_text(&mut app, 150, 42);
+        assert!(rendered.contains("Document Symbols"), "{rendered}");
+        let entries = log.lock().unwrap();
+        assert!(
+            entries.iter().any(|entry| {
+                entry.get("method").and_then(Value::as_str) == Some("textDocument/documentSymbol")
+            }),
+            "documentSymbol request missing"
+        );
+        drop(entries);
+
+        for ch in "inner".chars() {
+            press(&mut app, KeyCode::Char(ch), KeyModifiers::NONE);
+        }
+        {
+            let palette = app.palette.as_ref().unwrap();
+            assert_eq!(palette.items.len(), 1);
+            assert_eq!(palette.items[0].label, "  inner");
+        }
+        press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+        assert!(app.palette.is_none());
+        assert_eq!(
+            app.active_tab().unwrap().document.path().unwrap(),
+            main_path.as_path()
+        );
+        assert_eq!(
+            app.active_tab().unwrap().document.cursor(),
+            Position::new(2, 17),
+            "UTF-16 character 18 past the emoji maps to char column 17"
+        );
+
+        // Filtering among top-level symbols keeps the helper target.
+        press(
+            &mut app,
+            KeyCode::Char('o'),
+            KeyModifiers::CONTROL | KeyModifiers::SHIFT,
+        );
+        pump_lsp_until(&mut app, &mut lsp_rx, |app| {
+            app.palette.as_ref().is_some_and(|palette| {
+                palette.mode == PaletteMode::DocumentSymbols && palette.items.len() == 3
+            })
+        });
+        for ch in "helper".chars() {
+            press(&mut app, KeyCode::Char(ch), KeyModifiers::NONE);
+        }
+        press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+        assert_eq!(
+            app.active_tab().unwrap().document.cursor(),
+            Position::new(4, 3)
+        );
+
+        // Empty results surface a status instead of leaving the popup blank.
+        app.document_symbols.clear();
+        app.palette = Some(PaletteState {
+            mode: PaletteMode::DocumentSymbols,
+            query: String::new(),
+            selected: 0,
+            items: Vec::new(),
+            status: Some("Loading document symbols...".to_owned()),
+        });
+        app.pending_lsp.insert(
+            77_777,
+            PendingLspRequest::DocumentSymbol {
+                path_key: kurode_review::normalize_path_key(&main_path),
+            },
+        );
+        app.handle_lsp_event(LspEvent::DocumentSymbolsResult {
+            request_id: 77_777,
+            symbols: Vec::new(),
+        });
+        assert!(!app.pending_lsp.contains_key(&77_777));
+        assert_eq!(
+            app.palette.as_ref().unwrap().status.as_deref(),
+            Some("No symbols in this file")
+        );
+        app.shutdown_services();
+    }
+
+    #[test]
+    fn slice2_workspace_symbols_query_requery_filter_and_jump() {
+        let temp = slice2_workspace();
+        let root = temp.path().to_path_buf();
+        let config_dir = default_test_config_dir(&root);
+        let (mut app, mut lsp_rx, log) = open_slice2_main(&root, shell_only_config(), &config_dir);
+        let other_path = root.join("src/other.rs");
+
+        press(&mut app, KeyCode::Char('t'), KeyModifiers::CONTROL);
+        assert_eq!(
+            app.palette.as_ref().map(|palette| palette.mode),
+            Some(PaletteMode::WorkspaceSymbols)
+        );
+        pump_lsp_until(&mut app, &mut lsp_rx, |app| {
+            app.palette.as_ref().is_some_and(|palette| {
+                palette.mode == PaletteMode::WorkspaceSymbols
+                    && palette.items.len() == 2
+                    && app.workspace_symbols_completed
+            })
+        });
+        {
+            let palette = app.palette.as_ref().unwrap();
+            let labels: Vec<&str> = palette
+                .items
+                .iter()
+                .map(|item| item.label.as_str())
+                .collect();
+            assert_eq!(labels, vec!["alpha", "beta"]);
+            let alpha = &palette.items[0];
+            assert!(alpha.hint.contains("mod_a"), "{}", alpha.hint);
+            assert!(alpha.hint.contains("src/other.rs"), "{}", alpha.hint);
+        }
+        let rendered = render_text(&mut app, 150, 42);
+        assert!(rendered.contains("Workspace Symbols"), "{rendered}");
+
+        // Paste changes the query and re-issues workspace/symbol.
+        app.handle_crossterm_event(CrosstermEvent::Paste("alp".to_owned()));
+        assert_eq!(app.palette.as_ref().unwrap().query, "alp");
+        pump_lsp_until(&mut app, &mut lsp_rx, |app| {
+            app.palette.as_ref().is_some_and(|palette| {
+                palette.mode == PaletteMode::WorkspaceSymbols
+                    && palette.query == "alp"
+                    && palette.items.len() == 1
+                    && palette.items[0].label == "alpha"
+                    && app.workspace_symbols_completed
+            })
+        });
+        assert!(log.lock().unwrap().iter().any(|entry| {
+            entry.get("method").and_then(Value::as_str) == Some("workspace/symbol")
+                && entry.pointer("/params/query").and_then(Value::as_str) == Some("alp")
+        }));
+
+        // Typing adds a non-matching character; the stale result is ignored.
+        press(&mut app, KeyCode::Char('x'), KeyModifiers::NONE);
+        pump_lsp_until(&mut app, &mut lsp_rx, |app| {
+            app.palette.as_ref().is_some_and(|palette| {
+                palette.mode == PaletteMode::WorkspaceSymbols
+                    && palette.query == "alpx"
+                    && palette.items.is_empty()
+                    && app.workspace_symbols_completed
+                    && palette.status.as_deref() == Some("No matching symbols")
+            })
+        });
+        assert!(log.lock().unwrap().iter().any(|entry| {
+            entry.get("method").and_then(Value::as_str) == Some("workspace/symbol")
+                && entry.pointer("/params/query").and_then(Value::as_str) == Some("alpx")
+        }));
+
+        // Backspace re-issues the shorter query and restores the match.
+        press(&mut app, KeyCode::Backspace, KeyModifiers::NONE);
+        pump_lsp_until(&mut app, &mut lsp_rx, |app| {
+            app.palette.as_ref().is_some_and(|palette| {
+                palette.mode == PaletteMode::WorkspaceSymbols
+                    && palette.query == "alp"
+                    && palette.items.len() == 1
+                    && palette.items[0].label == "alpha"
+                    && app.workspace_symbols_completed
+            })
+        });
+        assert!(log.lock().unwrap().iter().any(|entry| {
+            entry.get("method").and_then(Value::as_str) == Some("workspace/symbol")
+                && entry.pointer("/params/query").and_then(Value::as_str) == Some("alp")
+        }));
+
+        press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+        assert!(app.palette.is_none());
+        assert_eq!(
+            app.active_tab().unwrap().document.path().unwrap(),
+            other_path.as_path()
+        );
+        assert_eq!(
+            app.active_tab().unwrap().document.cursor(),
+            Position::new(2, 7)
+        );
+
+        // Empty results show a clear status in the popup.
+        press(&mut app, KeyCode::Char('t'), KeyModifiers::CONTROL);
+        app.cancel_pending_lsp(|request| {
+            matches!(request, PendingLspRequest::WorkspaceSymbols { .. })
+        });
+        app.workspace_symbols_completed = false;
+        let generation = app.workspace_symbols_generation;
+        app.pending_lsp
+            .insert(88_888, PendingLspRequest::WorkspaceSymbols { generation });
+        app.handle_lsp_event(LspEvent::WorkspaceSymbolsResult {
+            request_id: 88_888,
+            symbols: Vec::new(),
+        });
+        assert_eq!(
+            app.palette.as_ref().unwrap().status.as_deref(),
+            Some("No workspace symbols found")
+        );
+        app.shutdown_services();
+    }
+
+    #[test]
+    fn slice2_workspace_symbols_generation_and_request_errors() {
+        let temp = slice2_workspace();
+        let root = temp.path().to_path_buf();
+        let config_dir = default_test_config_dir(&root);
+        let (mut app, _lsp_rx, _log) = open_slice2_main(&root, shell_only_config(), &config_dir);
+        let other_path = root.join("src/other.rs");
+
+        app.handle_action(Action::OpenWorkspaceSymbols);
+        let old_gen = app.workspace_symbols_generation;
+        let old_ids: Vec<u64> = app
+            .pending_lsp
+            .iter()
+            .filter_map(|(id, request)| {
+                matches!(request, PendingLspRequest::WorkspaceSymbols { .. }).then_some(*id)
+            })
+            .collect();
+        assert!(!old_ids.is_empty());
+
+        app.request_workspace_symbols("second");
+        assert!(app.workspace_symbols_generation > old_gen);
+        let new_gen = app.workspace_symbols_generation;
+        assert!(
+            !app.pending_lsp
+                .values()
+                .any(|request| matches!(request, PendingLspRequest::WorkspaceSymbols { generation } if *generation == old_gen)),
+            "superseded requests must be cancelled"
+        );
+
+        let stale_symbol = WorkspaceSymbol {
+            name: "stale_old".to_owned(),
+            kind: SymbolKind::Function,
+            location: LspLocation {
+                path: other_path.clone(),
+                range: LspRange::default(),
+            },
+            container_name: None,
+        };
+        for id in old_ids {
+            app.handle_lsp_event(LspEvent::WorkspaceSymbolsResult {
+                request_id: id,
+                symbols: vec![stale_symbol.clone()],
+            });
+        }
+        assert!(
+            app.workspace_symbols_candidates
+                .iter()
+                .all(|candidate| candidate.label != "stale_old"),
+            "stale request ids must not merge results"
+        );
+
+        app.pending_lsp.insert(
+            424_242,
+            PendingLspRequest::WorkspaceSymbols {
+                generation: new_gen.wrapping_sub(1),
+            },
+        );
+        app.handle_lsp_event(LspEvent::WorkspaceSymbolsResult {
+            request_id: 424_242,
+            symbols: vec![WorkspaceSymbol {
+                name: "stale_generation".to_owned(),
+                kind: SymbolKind::Function,
+                location: LspLocation {
+                    path: other_path.clone(),
+                    range: LspRange::default(),
+                },
+                container_name: None,
+            }],
+        });
+        assert!(!app.pending_lsp.contains_key(&424_242));
+        assert!(
+            app.workspace_symbols_candidates
+                .iter()
+                .all(|candidate| candidate.label != "stale_generation"),
+            "generation mismatch must drop results"
+        );
+
+        let current_ids: Vec<u64> = app
+            .pending_lsp
+            .iter()
+            .filter_map(|(id, request)| {
+                matches!(request, PendingLspRequest::WorkspaceSymbols { generation } if *generation == new_gen)
+                    .then_some(*id)
+            })
+            .collect();
+        assert!(!current_ids.is_empty());
+        for id in &current_ids {
+            app.handle_lsp_event(LspEvent::RequestError {
+                request_id: *id,
+                message: "boom".to_owned(),
+            });
+        }
+        assert!(app.workspace_symbols_completed);
+        assert!(
+            app.pending_lsp
+                .values()
+                .all(|request| !matches!(request, PendingLspRequest::WorkspaceSymbols { .. }))
+        );
+        assert_toast(&app, "Workspace symbols failed");
+        app.handle_lsp_event(LspEvent::WorkspaceSymbolsResult {
+            request_id: current_ids[0],
+            symbols: vec![stale_symbol],
+        });
+        assert!(
+            app.workspace_symbols_candidates
+                .iter()
+                .all(|candidate| candidate.label != "stale_old")
+        );
+        app.shutdown_services();
+    }
+
+    #[test]
+    fn slice2_references_dedupe_filter_jump_and_empty() {
+        let temp = slice2_workspace();
+        let root = temp.path().to_path_buf();
+        let config_dir = default_test_config_dir(&root);
+        let (mut app, mut lsp_rx, log) = open_slice2_main(&root, shell_only_config(), &config_dir);
+        let main_path = root.join("src/main.rs");
+        let other_path = root.join("src/other.rs");
+
+        app.active_tab_mut()
+            .unwrap()
+            .document
+            .buffer_mut()
+            .set_cursor(Position::new(2, 17), false);
+        press(&mut app, KeyCode::F(12), KeyModifiers::SHIFT);
+        pump_lsp_until(&mut app, &mut lsp_rx, |app| {
+            app.palette.as_ref().is_some_and(|palette| {
+                palette.mode == PaletteMode::References && palette.items.len() == 2
+            })
+        });
+        {
+            let palette = app.palette.as_ref().unwrap();
+            let labels: Vec<&str> = palette
+                .items
+                .iter()
+                .map(|item| item.label.as_str())
+                .collect();
+            assert_eq!(labels, vec!["src/other.rs", "src/main.rs"]);
+            assert_eq!(palette.items[0].hint, "L:3 C:8");
+            assert_eq!(palette.items[1].hint, "L:5 C:4");
+        }
+        let rendered = render_text(&mut app, 150, 42);
+        assert!(rendered.contains("References"), "{rendered}");
+        assert!(log.lock().unwrap().iter().any(|entry| {
+            entry.get("method").and_then(Value::as_str) == Some("textDocument/references")
+        }));
+
+        for ch in "other".chars() {
+            press(&mut app, KeyCode::Char(ch), KeyModifiers::NONE);
+        }
+        {
+            let palette = app.palette.as_ref().unwrap();
+            assert_eq!(palette.items.len(), 1);
+            assert_eq!(palette.items[0].label, "src/other.rs");
+        }
+        press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+        assert!(app.palette.is_none());
+        assert_eq!(
+            app.active_tab().unwrap().document.path().unwrap(),
+            other_path.as_path()
+        );
+        assert_eq!(
+            app.active_tab().unwrap().document.cursor(),
+            Position::new(2, 7)
+        );
+
+        // Triggering from the other file and filtering back to main works.
+        press(&mut app, KeyCode::F(12), KeyModifiers::SHIFT);
+        pump_lsp_until(&mut app, &mut lsp_rx, |app| {
+            app.palette.as_ref().is_some_and(|palette| {
+                palette.mode == PaletteMode::References && palette.items.len() == 2
+            })
+        });
+        for ch in "main".chars() {
+            press(&mut app, KeyCode::Char(ch), KeyModifiers::NONE);
+        }
+        press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+        assert_eq!(
+            app.active_tab().unwrap().document.path().unwrap(),
+            main_path.as_path()
+        );
+        assert_eq!(
+            app.active_tab().unwrap().document.cursor(),
+            Position::new(4, 3)
+        );
+
+        // Empty reference responses toast and do not open the popup.
+        app.active_tab_mut()
+            .unwrap()
+            .document
+            .buffer_mut()
+            .set_cursor(Position::new(0, 0), false);
+        press(&mut app, KeyCode::F(12), KeyModifiers::SHIFT);
+        pump_lsp_until(&mut app, &mut lsp_rx, |app| {
+            app.toast
+                .as_ref()
+                .is_some_and(|toast| toast.message.contains("No references found"))
+        });
+        assert!(app.palette.is_none());
+        assert!(app.pending_lsp.is_empty());
+        app.shutdown_services();
+    }
+
+    #[test]
+    fn slice2_formatting_document_selection_undo_empty_and_stale() {
+        let temp = slice2_workspace();
+        let root = temp.path().to_path_buf();
+        let config_dir = default_test_config_dir(&root);
+        let (mut app, mut lsp_rx, log) = open_slice2_main(&root, shell_only_config(), &config_dir);
+        let main_path = root.join("src/main.rs");
+        let other_path = root.join("src/other.rs");
+        let key = kurode_review::normalize_path_key(&main_path);
+        let original = app.active_tab().unwrap().document.text();
+
+        // FormatSelection without a selection prompts instead of sending.
+        app.handle_action(Action::FormatSelection);
+        assert_toast(&app, "Select text to format first");
+        assert!(app.pending_lsp.is_empty());
+
+        // Ctrl+Shift+I formats the document, marks it dirty, and is one undo.
+        press(
+            &mut app,
+            KeyCode::Char('i'),
+            KeyModifiers::CONTROL | KeyModifiers::SHIFT,
+        );
+        pump_lsp_until(&mut app, &mut lsp_rx, |app| {
+            app.active_tab()
+                .is_some_and(|tab| tab.document.text().starts_with("let x = 1;\n"))
+        });
+        {
+            let tab = app.active_tab().unwrap();
+            assert!(tab.document.is_dirty());
+            assert!(tab.document.text().contains("let x = 1;"));
+        }
+        assert_toast(&app, "Formatted main.rs");
+        {
+            let entries = log.lock().unwrap();
+            let request = entries
+                .iter()
+                .find(|entry| {
+                    entry.get("method").and_then(Value::as_str) == Some("textDocument/formatting")
+                })
+                .expect("formatting request");
+            assert_eq!(request["params"]["options"]["tabSize"], 4);
+            assert_eq!(request["params"]["options"]["insertSpaces"], true);
+        }
+        assert!(app.pending_lsp.is_empty());
+        press(&mut app, KeyCode::Char('z'), KeyModifiers::CONTROL);
+        assert_eq!(app.active_tab().unwrap().document.text(), original);
+        assert!(!app.active_tab().unwrap().document.is_dirty());
+
+        // Range formatting converts the selection to a UTF-16 LSP range.
+        {
+            let tab = app.active_tab_mut().unwrap();
+            tab.document
+                .buffer_mut()
+                .set_cursor(Position::new(2, 17), false);
+            tab.document
+                .buffer_mut()
+                .set_cursor(Position::new(2, 22), true);
+        }
+        app.handle_action(Action::FormatSelection);
+        pump_lsp_until(&mut app, &mut lsp_rx, |app| {
+            app.active_tab()
+                .is_some_and(|tab| tab.document.text().contains("RANGED();"))
+        });
+        assert!(app.active_tab().unwrap().document.is_dirty());
+        {
+            let entries = log.lock().unwrap();
+            let request = entries
+                .iter()
+                .find(|entry| {
+                    entry.get("method").and_then(Value::as_str)
+                        == Some("textDocument/rangeFormatting")
+                })
+                .expect("range formatting request");
+            assert_eq!(request["params"]["range"]["start"]["line"], 2);
+            assert_eq!(request["params"]["range"]["start"]["character"], 18);
+            assert_eq!(request["params"]["range"]["end"]["line"], 2);
+            assert_eq!(request["params"]["range"]["end"]["character"], 23);
+        }
+        press(&mut app, KeyCode::Char('z'), KeyModifiers::CONTROL);
+        assert_eq!(app.active_tab().unwrap().document.text(), original);
+
+        // Empty edits report "Already formatted" without touching the buffer.
+        let revision = app.active_tab().unwrap().document.buffer().revision();
+        app.pending_lsp.insert(
+            91_000,
+            PendingLspRequest::Formatting {
+                path_key: key.clone(),
+                revision,
+            },
+        );
+        app.handle_lsp_event(LspEvent::FormattingResult {
+            request_id: 91_000,
+            edits: Vec::new(),
+        });
+        assert_toast(&app, "Already formatted");
+        assert_eq!(app.active_tab().unwrap().document.text(), original);
+        assert!(!app.pending_lsp.contains_key(&91_000));
+
+        // A response arriving after the buffer was edited is dropped.
+        let revision = app.active_tab().unwrap().document.buffer().revision();
+        app.pending_lsp.insert(
+            91_001,
+            PendingLspRequest::Formatting {
+                path_key: key.clone(),
+                revision,
+            },
+        );
+        press(&mut app, KeyCode::Char('q'), KeyModifiers::NONE);
+        let edited = app.active_tab().unwrap().document.text();
+        assert_ne!(edited, original);
+        app.handle_lsp_event(LspEvent::FormattingResult {
+            request_id: 91_001,
+            edits: vec![LspTextEdit {
+                range: LspRange {
+                    start: LspPosition {
+                        line: 0,
+                        character: 0,
+                    },
+                    end: LspPosition {
+                        line: 0,
+                        character: 9,
+                    },
+                },
+                new_text: "STALE".to_owned(),
+            }],
+        });
+        assert_toast(&app, "Formatting skipped: document changed");
+        assert_eq!(app.active_tab().unwrap().document.text(), edited);
+        assert!(!app.pending_lsp.contains_key(&91_001));
+
+        // Switching to another tab before the response also drops it.
+        let revision = app.active_tab().unwrap().document.buffer().revision();
+        app.pending_lsp.insert(
+            91_002,
+            PendingLspRequest::Formatting {
+                path_key: key.clone(),
+                revision,
+            },
+        );
+        app.open_file(&other_path);
+        let other_before = app.active_tab().unwrap().document.text();
+        app.handle_lsp_event(LspEvent::FormattingResult {
+            request_id: 91_002,
+            edits: vec![LspTextEdit {
+                range: LspRange {
+                    start: LspPosition {
+                        line: 0,
+                        character: 0,
+                    },
+                    end: LspPosition {
+                        line: 0,
+                        character: 2,
+                    },
+                },
+                new_text: "XX".to_owned(),
+            }],
+        });
+        assert_toast(&app, "Formatting skipped: document changed");
+        assert_eq!(app.active_tab().unwrap().document.text(), other_before);
+        assert!(!app.pending_lsp.contains_key(&91_002));
+
+        // LSP request errors surface the formatting failure and release state.
+        app.open_file(&main_path);
+        let revision = app.active_tab().unwrap().document.buffer().revision();
+        app.pending_lsp.insert(
+            91_003,
+            PendingLspRequest::Formatting {
+                path_key: key,
+                revision,
+            },
+        );
+        app.handle_lsp_event(LspEvent::RequestError {
+            request_id: 91_003,
+            message: "boom".to_owned(),
+        });
+        assert_toast(&app, "Formatting failed: boom");
+        assert!(app.pending_lsp.is_empty());
+        app.shutdown_services();
+    }
+
+    #[test]
+    fn slice2_navigation_declaration_implementation_type_definition_and_commands() {
+        let temp = slice2_workspace();
+        let root = temp.path().to_path_buf();
+        let config_dir = default_test_config_dir(&root);
+        let (mut app, mut lsp_rx, log) = open_slice2_main(&root, shell_only_config(), &config_dir);
+        let main_path = root.join("src/main.rs");
+
+        let expected_commands = [
+            ("LSP: Go to Declaration", "Ctrl+F12"),
+            ("LSP: Go to Implementation", ""),
+            ("LSP: Go to Type Definition", ""),
+            ("LSP: Document Symbols", "Ctrl+Shift+O"),
+            ("LSP: Workspace Symbols", "Ctrl+T"),
+            ("LSP: Find References", "Shift+F12"),
+            ("LSP: Format Document", "Ctrl+Shift+I"),
+            ("LSP: Format Selection", ""),
+        ];
+        for (title, shortcut) in expected_commands {
+            let spec = app
+                .commands
+                .iter()
+                .find(|spec| spec.title == title)
+                .unwrap_or_else(|| panic!("missing command {title}"));
+            assert_eq!(spec.shortcut, shortcut, "{title}");
+        }
+
+        app.active_tab_mut()
+            .unwrap()
+            .document
+            .buffer_mut()
+            .set_cursor(Position::new(2, 17), false);
+        press(&mut app, KeyCode::F(12), KeyModifiers::CONTROL);
+        pump_lsp_until(&mut app, &mut lsp_rx, |app| {
+            app.active_tab()
+                .and_then(|tab| tab.document.path())
+                .is_some_and(|path| path.ends_with("other.rs"))
+        });
+        assert_eq!(
+            app.active_tab().unwrap().document.cursor(),
+            Position::new(2, 7)
+        );
+        assert!(log.lock().unwrap().iter().any(|entry| {
+            entry.get("method").and_then(Value::as_str) == Some("textDocument/declaration")
+        }));
+        press(&mut app, KeyCode::Char('-'), KeyModifiers::ALT);
+        assert_eq!(
+            app.active_tab().unwrap().document.path().unwrap(),
+            main_path.as_path()
+        );
+        assert_eq!(
+            app.active_tab().unwrap().document.cursor(),
+            Position::new(2, 17)
+        );
+
+        // Go to Implementation is reachable through the command palette.
+        press(&mut app, KeyCode::F(1), KeyModifiers::NONE);
+        for ch in "go to implementation".chars() {
+            press(&mut app, KeyCode::Char(ch), KeyModifiers::NONE);
+        }
+        press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+        pump_lsp_until(&mut app, &mut lsp_rx, |app| {
+            app.active_tab()
+                .and_then(|tab| tab.document.path())
+                .is_some_and(|path| path.ends_with("other.rs"))
+        });
+        assert_eq!(
+            app.active_tab().unwrap().document.cursor(),
+            Position::new(1, 7)
+        );
+        assert!(log.lock().unwrap().iter().any(|entry| {
+            entry.get("method").and_then(Value::as_str) == Some("textDocument/implementation")
+        }));
+        press(&mut app, KeyCode::Char('-'), KeyModifiers::ALT);
+        assert_eq!(
+            app.active_tab().unwrap().document.path().unwrap(),
+            main_path.as_path()
+        );
+
+        // Go to Type Definition is available as an Action.
+        app.handle_action(Action::GoToTypeDefinition);
+        pump_lsp_until(&mut app, &mut lsp_rx, |app| {
+            app.active_tab()
+                .and_then(|tab| tab.document.path())
+                .is_some_and(|path| path.ends_with("other.rs"))
+        });
+        assert_eq!(
+            app.active_tab().unwrap().document.cursor(),
+            Position::new(0, 3)
+        );
+        assert!(log.lock().unwrap().iter().any(|entry| {
+            entry.get("method").and_then(Value::as_str) == Some("textDocument/typeDefinition")
+        }));
+        press(&mut app, KeyCode::Char('-'), KeyModifiers::ALT);
+        assert_eq!(
+            app.active_tab().unwrap().document.path().unwrap(),
+            main_path.as_path()
+        );
+
+        // Empty navigation results toast with per-kind wording.
+        app.active_tab_mut()
+            .unwrap()
+            .document
+            .buffer_mut()
+            .set_cursor(Position::new(0, 0), false);
+        press(&mut app, KeyCode::F(12), KeyModifiers::CONTROL);
+        pump_lsp_until(&mut app, &mut lsp_rx, |app| {
+            app.toast
+                .as_ref()
+                .is_some_and(|toast| toast.message.contains("No declaration found"))
+        });
+        assert!(app.pending_lsp.is_empty());
+        press(&mut app, KeyCode::F(1), KeyModifiers::NONE);
+        for ch in "go to implementation".chars() {
+            press(&mut app, KeyCode::Char(ch), KeyModifiers::NONE);
+        }
+        press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+        pump_lsp_until(&mut app, &mut lsp_rx, |app| {
+            app.toast
+                .as_ref()
+                .is_some_and(|toast| toast.message.contains("No implementation found"))
+        });
+        press(&mut app, KeyCode::F(1), KeyModifiers::NONE);
+        for ch in "go to type definition".chars() {
+            press(&mut app, KeyCode::Char(ch), KeyModifiers::NONE);
+        }
+        press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+        pump_lsp_until(&mut app, &mut lsp_rx, |app| {
+            app.toast
+                .as_ref()
+                .is_some_and(|toast| toast.message.contains("No type definition found"))
+        });
+        assert_eq!(
+            app.active_tab().unwrap().document.path().unwrap(),
+            main_path.as_path()
+        );
+        app.shutdown_services();
+    }
+
+    #[test]
+    fn slice2_unavailable_lsp_actions_toast_and_workspace_symbols_status() {
+        let temp = slice2_workspace();
+        let root = temp.path();
+        let (mut app, _term_rx) = new_app(root, shell_only_config(), (140, 40));
+        app.open_file(root.join("src/main.rs"));
+
+        app.handle_action(Action::GoToDeclaration);
+        assert_toast(&app, "LSP server unavailable for declaration");
+        app.handle_action(Action::GoToImplementation);
+        assert_toast(&app, "LSP server unavailable for implementation");
+        app.handle_action(Action::GoToTypeDefinition);
+        assert_toast(&app, "LSP server unavailable for type definition");
+        app.handle_action(Action::FindReferences);
+        assert_toast(&app, "LSP server unavailable for references");
+        app.handle_action(Action::FormatDocument);
+        assert_toast(&app, "LSP server unavailable for formatting");
+        app.handle_action(Action::ShowDocumentSymbols);
+        assert_toast(&app, "LSP server unavailable for document symbols");
+        assert!(app.palette.is_none());
+        app.handle_action(Action::FormatSelection);
+        assert_toast(&app, "Select text to format first");
+        {
+            let tab = app.active_tab_mut().unwrap();
+            tab.document
+                .buffer_mut()
+                .set_cursor(Position::new(0, 0), false);
+            tab.document
+                .buffer_mut()
+                .set_cursor(Position::new(0, 3), true);
+        }
+        app.handle_action(Action::FormatSelection);
+        assert_toast(&app, "LSP server unavailable for formatting");
+        assert!(app.pending_lsp.is_empty());
+
+        app.handle_action(Action::OpenWorkspaceSymbols);
+        let palette = app.palette.as_ref().expect("workspace symbols palette");
+        assert_eq!(palette.mode, PaletteMode::WorkspaceSymbols);
+        assert_eq!(palette.status.as_deref(), Some("No LSP server available"));
+        assert!(app.workspace_symbols_completed);
+        assert!(app.workspace_symbols_unavailable);
+        assert!(app.pending_lsp.is_empty());
+        press(&mut app, KeyCode::Esc, KeyModifiers::NONE);
+        assert!(app.palette.is_none());
+    }
+
+    // ------------------------------------------------------------------
+    // App-layer review fixes: cancellation, late results, formatting, find
+    // isolation and header language tracking.
+    // ------------------------------------------------------------------
+
+    fn test_reference_location(path: &Path) -> LspLocation {
+        LspLocation {
+            path: path.to_path_buf(),
+            range: LspRange {
+                start: LspPosition {
+                    line: 0,
+                    character: 0,
+                },
+                end: LspPosition {
+                    line: 0,
+                    character: 1,
+                },
+            },
+        }
+    }
+
+    #[test]
+    fn late_references_result_is_dropped_when_palette_open_or_file_changed() {
+        let temp = workspace_fixture();
+        let (mut app, _rx) = new_app(temp.path(), Config::default(), (120, 30));
+        let main_path = temp.path().join("src/main.rs");
+        let notes_path = temp.path().join("notes.txt");
+        app.open_file(&main_path);
+        let main_key = kurode_review::normalize_path_key(&main_path);
+
+        app.pending_lsp.insert(
+            400,
+            PendingLspRequest::Reference {
+                path_key: main_key.clone(),
+            },
+        );
+        app.open_command_palette();
+        assert!(
+            !app.pending_lsp.contains_key(&400),
+            "opening the palette must cancel an in-flight references request"
+        );
+        let items_before = app.palette.as_ref().unwrap().items.len();
+
+        app.pending_lsp.insert(
+            401,
+            PendingLspRequest::Reference {
+                path_key: main_key.clone(),
+            },
+        );
+        app.handle_lsp_event(LspEvent::ReferencesResult {
+            request_id: 401,
+            locations: vec![test_reference_location(&notes_path)],
+        });
+        let palette = app.palette.as_ref().expect("command palette stays open");
+        assert_eq!(palette.mode, PaletteMode::Commands);
+        assert_eq!(palette.items.len(), items_before);
+        assert!(app.references.is_empty());
+        assert!(!app.pending_lsp.contains_key(&401));
+
+        app.toast = None;
+        app.pending_lsp.insert(
+            402,
+            PendingLspRequest::Reference {
+                path_key: main_key.clone(),
+            },
+        );
+        app.handle_lsp_event(LspEvent::ReferencesResult {
+            request_id: 402,
+            locations: Vec::new(),
+        });
+        assert!(
+            app.toast.is_none(),
+            "late empty references must not toast over the palette"
+        );
+        assert!(app.references.is_empty());
+
+        press(&mut app, KeyCode::Esc, KeyModifiers::NONE);
+        assert!(app.palette.is_none());
+        app.pending_lsp
+            .insert(403, PendingLspRequest::Reference { path_key: main_key });
+        app.open_file(&notes_path);
+        assert!(app.pending_lsp.contains_key(&403));
+        app.handle_lsp_event(LspEvent::ReferencesResult {
+            request_id: 403,
+            locations: vec![test_reference_location(&main_path)],
+        });
+        assert!(app.palette.is_none());
+        assert!(app.references.is_empty());
+        assert_eq!(
+            app.active_tab().unwrap().document.path().unwrap(),
+            notes_path.as_path()
+        );
+    }
+
+    #[test]
+    fn late_navigation_result_is_dropped_when_palette_open_or_file_changed() {
+        let temp = workspace_fixture();
+        let (mut app, _rx) = new_app(temp.path(), Config::default(), (120, 30));
+        let main_path = temp.path().join("src/main.rs");
+        let notes_path = temp.path().join("notes.txt");
+        app.open_file(&main_path);
+        app.active_tab_mut()
+            .unwrap()
+            .document
+            .buffer_mut()
+            .set_cursor(Position::new(0, 2), false);
+        let main_key = kurode_review::normalize_path_key(&main_path);
+
+        app.pending_lsp.insert(
+            301,
+            PendingLspRequest::Declaration {
+                path_key: main_key.clone(),
+            },
+        );
+        app.open_command_palette();
+        assert!(
+            app.pending_lsp.contains_key(&301),
+            "navigation requests are not palette requests"
+        );
+        app.handle_lsp_event(LspEvent::NavigationResult {
+            request_id: 301,
+            kind: NavigationKind::Declaration,
+            locations: vec![test_reference_location(&notes_path)],
+        });
+        assert_eq!(
+            app.palette.as_ref().map(|palette| palette.mode),
+            Some(PaletteMode::Commands)
+        );
+        assert_eq!(
+            app.active_tab().unwrap().document.path().unwrap(),
+            main_path.as_path()
+        );
+        assert_eq!(
+            app.active_tab().unwrap().document.cursor(),
+            Position::new(0, 2)
+        );
+        assert!(app.navigation_back.is_empty());
+
+        app.toast = None;
+        app.pending_lsp.insert(
+            302,
+            PendingLspRequest::Implementation {
+                path_key: main_key.clone(),
+            },
+        );
+        app.handle_lsp_event(LspEvent::NavigationResult {
+            request_id: 302,
+            kind: NavigationKind::Declaration,
+            locations: Vec::new(),
+        });
+        assert!(app.toast.is_none(), "kind mismatch must drop silently");
+        assert_eq!(
+            app.palette.as_ref().map(|palette| palette.mode),
+            Some(PaletteMode::Commands)
+        );
+
+        app.pending_lsp
+            .insert(303, PendingLspRequest::Declaration { path_key: main_key });
+        app.handle_lsp_event(LspEvent::NavigationResult {
+            request_id: 303,
+            kind: NavigationKind::Declaration,
+            locations: Vec::new(),
+        });
+        assert!(
+            app.toast.is_none(),
+            "late empty navigation must not toast over the palette"
+        );
+
+        press(&mut app, KeyCode::Esc, KeyModifiers::NONE);
+        assert!(app.palette.is_none());
+        app.open_file(&notes_path);
+        app.active_tab_mut()
+            .unwrap()
+            .document
+            .buffer_mut()
+            .set_cursor(Position::new(0, 1), false);
+        let notes_key = kurode_review::normalize_path_key(&notes_path);
+        let notes_revision = app.active_tab().unwrap().document.buffer().revision();
+        app.pending_lsp.insert(
+            304,
+            PendingLspRequest::Declaration {
+                path_key: kurode_review::normalize_path_key(&main_path),
+            },
+        );
+        app.handle_lsp_event(LspEvent::NavigationResult {
+            request_id: 304,
+            kind: NavigationKind::Declaration,
+            locations: vec![test_reference_location(&main_path)],
+        });
+        assert_eq!(
+            app.active_tab().unwrap().document.path().unwrap(),
+            notes_path.as_path()
+        );
+        assert_eq!(
+            app.active_tab().unwrap().document.cursor(),
+            Position::new(0, 1)
+        );
+        assert!(app.navigation_back.is_empty());
+        assert_eq!(
+            app.active_tab().unwrap().document.buffer().revision(),
+            notes_revision
+        );
+        assert_ne!(notes_key, kurode_review::normalize_path_key(&main_path));
+    }
+
+    #[test]
+    fn palette_mode_close_and_switch_cancel_matching_requests_only() {
+        let temp = workspace_fixture();
+        let (mut app, _rx) = new_app(temp.path(), Config::default(), (120, 30));
+        let main_path = temp.path().join("src/main.rs");
+        app.open_file(&main_path);
+        let key = kurode_review::normalize_path_key(&main_path);
+
+        app.palette = Some(PaletteState {
+            mode: PaletteMode::DocumentSymbols,
+            query: String::new(),
+            selected: 0,
+            items: Vec::new(),
+            status: None,
+        });
+        app.pending_lsp.insert(
+            501,
+            PendingLspRequest::DocumentSymbol {
+                path_key: key.clone(),
+            },
+        );
+        app.pending_lsp.insert(
+            502,
+            PendingLspRequest::Reference {
+                path_key: key.clone(),
+            },
+        );
+        press(&mut app, KeyCode::Esc, KeyModifiers::NONE);
+        assert!(app.palette.is_none());
+        assert!(!app.pending_lsp.contains_key(&501));
+        assert!(app.pending_lsp.contains_key(&502));
+
+        app.palette = Some(PaletteState {
+            mode: PaletteMode::References,
+            query: String::new(),
+            selected: 0,
+            items: Vec::new(),
+            status: None,
+        });
+        press(&mut app, KeyCode::Esc, KeyModifiers::NONE);
+        assert!(!app.pending_lsp.contains_key(&502));
+
+        app.pending_lsp.insert(
+            503,
+            PendingLspRequest::DocumentSymbol {
+                path_key: key.clone(),
+            },
+        );
+        app.toast = None;
+        app.handle_lsp_event(LspEvent::RequestError {
+            request_id: 503,
+            message: "late doc".to_owned(),
+        });
+        assert!(
+            app.toast.is_none(),
+            "late document-symbol error after close must not toast"
+        );
+        assert!(app.pending_lsp.is_empty());
+        assert!(
+            app.output_log
+                .iter()
+                .any(|entry| entry.message.contains("request failed (503)"))
+        );
+
+        app.pending_lsp.insert(
+            504,
+            PendingLspRequest::Reference {
+                path_key: key.clone(),
+            },
+        );
+        app.toast = None;
+        app.handle_lsp_event(LspEvent::RequestError {
+            request_id: 504,
+            message: "late ref".to_owned(),
+        });
+        assert!(
+            app.toast.is_none(),
+            "late references error after close must not toast"
+        );
+
+        app.palette = Some(PaletteState {
+            mode: PaletteMode::References,
+            query: String::new(),
+            selected: 0,
+            items: Vec::new(),
+            status: None,
+        });
+        app.pending_lsp.insert(
+            505,
+            PendingLspRequest::Reference {
+                path_key: key.clone(),
+            },
+        );
+        app.handle_lsp_event(LspEvent::RequestError {
+            request_id: 505,
+            message: "ref boom".to_owned(),
+        });
+        assert_toast(&app, "References failed");
+        assert_eq!(
+            app.palette.as_ref().unwrap().status.as_deref(),
+            Some("References failed: ref boom")
+        );
+        press(&mut app, KeyCode::Esc, KeyModifiers::NONE);
+
+        let generation = app.workspace_symbols_generation;
+        app.palette = Some(PaletteState {
+            mode: PaletteMode::WorkspaceSymbols,
+            query: String::new(),
+            selected: 0,
+            items: Vec::new(),
+            status: None,
+        });
+        app.pending_lsp
+            .insert(506, PendingLspRequest::WorkspaceSymbols { generation });
+        press(&mut app, KeyCode::Esc, KeyModifiers::NONE);
+        assert!(!app.pending_lsp.contains_key(&506));
+        assert!(app.workspace_symbols_generation > generation);
+
+        app.palette = None;
+        let generation = app.workspace_symbols_generation;
+        app.pending_lsp.insert(
+            507,
+            PendingLspRequest::DocumentSymbol {
+                path_key: key.clone(),
+            },
+        );
+        app.pending_lsp.insert(
+            508,
+            PendingLspRequest::Reference {
+                path_key: key.clone(),
+            },
+        );
+        app.pending_lsp
+            .insert(509, PendingLspRequest::WorkspaceSymbols { generation });
+        app.pending_lsp
+            .insert(510, PendingLspRequest::Definition { path_key: key });
+        app.open_command_palette();
+        assert!(!app.pending_lsp.contains_key(&507));
+        assert!(!app.pending_lsp.contains_key(&508));
+        assert!(!app.pending_lsp.contains_key(&509));
+        assert!(
+            app.pending_lsp.contains_key(&510),
+            "unrelated requests must survive palette switching"
+        );
+    }
+
+    fn test_workspace_symbol(path: &Path, name: &str) -> WorkspaceSymbol {
+        WorkspaceSymbol {
+            name: name.to_owned(),
+            kind: SymbolKind::Function,
+            location: test_reference_location(path),
+            container_name: Some("mod_a".to_owned()),
+        }
+    }
+
+    #[test]
+    fn workspace_symbols_partial_results_and_errors_aggregate() {
+        let temp = workspace_fixture();
+        let (mut app, _rx) = new_app(temp.path(), Config::default(), (120, 30));
+        let path = temp.path().join("src/main.rs");
+        app.palette = Some(PaletteState {
+            mode: PaletteMode::WorkspaceSymbols,
+            query: String::new(),
+            selected: 0,
+            items: Vec::new(),
+            status: None,
+        });
+        app.workspace_symbols_generation = 42;
+        app.workspace_symbols_completed = false;
+        app.workspace_symbols_unavailable = false;
+        app.workspace_symbols_errors = 0;
+        app.workspace_symbols_error_notified = false;
+        app.workspace_symbols_candidates.clear();
+        app.workspace_symbols_seen.clear();
+        app.pending_lsp
+            .insert(601, PendingLspRequest::WorkspaceSymbols { generation: 42 });
+        app.pending_lsp
+            .insert(602, PendingLspRequest::WorkspaceSymbols { generation: 42 });
+
+        app.handle_lsp_event(LspEvent::WorkspaceSymbolsResult {
+            request_id: 601,
+            symbols: vec![test_workspace_symbol(&path, "alpha")],
+        });
+        assert!(!app.workspace_symbols_completed);
+        assert_eq!(app.workspace_symbols_candidates.len(), 1);
+        let palette = app.palette.as_ref().unwrap();
+        assert_eq!(palette.items.len(), 1);
+        assert_eq!(palette.items[0].label, "alpha");
+        assert_eq!(
+            palette.status.as_deref(),
+            Some("Showing partial results...")
+        );
+
+        app.toast = None;
+        app.handle_lsp_event(LspEvent::RequestError {
+            request_id: 602,
+            message: "timeout".to_owned(),
+        });
+        assert!(app.workspace_symbols_completed);
+        assert_eq!(app.workspace_symbols_errors, 1);
+        assert_eq!(app.workspace_symbols_candidates.len(), 1);
+        let palette = app.palette.as_ref().unwrap();
+        assert_eq!(palette.items.len(), 1);
+        assert_eq!(palette.items[0].label, "alpha");
+        assert_eq!(
+            palette.status.as_deref(),
+            Some("Some LSP servers failed; showing partial results")
+        );
+        assert_toast(&app, "Workspace symbols failed: timeout");
+        assert!(app.pending_lsp.is_empty());
+
+        app.toast = None;
+        app.pending_lsp
+            .insert(603, PendingLspRequest::WorkspaceSymbols { generation: 41 });
+        app.handle_lsp_event(LspEvent::RequestError {
+            request_id: 603,
+            message: "stale".to_owned(),
+        });
+        assert_eq!(app.workspace_symbols_errors, 1);
+        assert!(
+            app.toast.is_none(),
+            "old generation errors must not toast or change status"
+        );
+    }
+
+    #[test]
+    fn workspace_symbols_all_errors_report_failed_status_and_single_toast() {
+        let temp = workspace_fixture();
+        let (mut app, _rx) = new_app(temp.path(), Config::default(), (120, 30));
+        app.palette = Some(PaletteState {
+            mode: PaletteMode::WorkspaceSymbols,
+            query: String::new(),
+            selected: 0,
+            items: Vec::new(),
+            status: None,
+        });
+        app.workspace_symbols_generation = 7;
+        app.workspace_symbols_completed = false;
+        app.workspace_symbols_unavailable = false;
+        app.workspace_symbols_errors = 0;
+        app.workspace_symbols_error_notified = false;
+        app.workspace_symbols_candidates.clear();
+        app.workspace_symbols_seen.clear();
+        app.pending_lsp
+            .insert(701, PendingLspRequest::WorkspaceSymbols { generation: 7 });
+        app.pending_lsp
+            .insert(702, PendingLspRequest::WorkspaceSymbols { generation: 7 });
+
+        app.toast = None;
+        app.handle_lsp_event(LspEvent::RequestError {
+            request_id: 701,
+            message: "first".to_owned(),
+        });
+        assert_eq!(app.workspace_symbols_errors, 1);
+        assert!(!app.workspace_symbols_completed);
+        assert_toast(&app, "Workspace symbols failed: first");
+
+        app.toast = None;
+        app.handle_lsp_event(LspEvent::RequestError {
+            request_id: 702,
+            message: "second".to_owned(),
+        });
+        assert_eq!(app.workspace_symbols_errors, 2);
+        assert!(app.workspace_symbols_completed);
+        assert!(
+            app.toast.is_none(),
+            "same generation should toast only once"
+        );
+        let palette = app.palette.as_ref().unwrap();
+        assert_eq!(
+            palette.status.as_deref(),
+            Some("Workspace symbol search failed")
+        );
+        assert!(palette.items.is_empty());
+        assert!(
+            !palette
+                .status
+                .as_deref()
+                .unwrap_or_default()
+                .contains("No workspace symbols found")
+        );
+    }
+
+    #[test]
+    fn formatting_requests_cancel_pending_before_validation_and_clarify_errors() {
+        let temp = workspace_fixture();
+        let (mut app, _rx) = new_app(temp.path(), Config::default(), (120, 30));
+        let main_path = temp.path().join("src/main.rs");
+        let key = kurode_review::normalize_path_key(&main_path);
+
+        app.pending_lsp.insert(
+            801,
+            PendingLspRequest::Formatting {
+                path_key: key.clone(),
+                revision: 0,
+            },
+        );
+        app.pending_lsp.insert(
+            802,
+            PendingLspRequest::RangeFormatting {
+                path_key: key.clone(),
+                revision: 0,
+            },
+        );
+        app.handle_action(Action::FormatDocument);
+        assert_toast(&app, "No active file to format");
+        assert!(app.pending_lsp.is_empty());
+
+        app.pending_lsp.insert(
+            803,
+            PendingLspRequest::Formatting {
+                path_key: key.clone(),
+                revision: 0,
+            },
+        );
+        app.handle_action(Action::FormatSelection);
+        assert_toast(&app, "No active file to format");
+        assert!(app.pending_lsp.is_empty());
+
+        app.tabs.push(Tab::new(Document::untitled()));
+        app.active_tab = Some(0);
+        app.pending_lsp.insert(
+            804,
+            PendingLspRequest::Formatting {
+                path_key: key.clone(),
+                revision: 0,
+            },
+        );
+        app.handle_action(Action::FormatDocument);
+        assert_toast(&app, "Save the file before formatting");
+        assert!(app.pending_lsp.is_empty());
+
+        app.pending_lsp.insert(
+            805,
+            PendingLspRequest::RangeFormatting {
+                path_key: key.clone(),
+                revision: 0,
+            },
+        );
+        app.handle_action(Action::FormatSelection);
+        assert_toast(&app, "Save the file before formatting");
+        assert!(app.pending_lsp.is_empty());
+
+        app.open_file(&main_path);
+        app.pending_lsp.insert(
+            806,
+            PendingLspRequest::Formatting {
+                path_key: key.clone(),
+                revision: 0,
+            },
+        );
+        app.pending_lsp.insert(
+            807,
+            PendingLspRequest::RangeFormatting {
+                path_key: key,
+                revision: 0,
+            },
+        );
+        app.handle_action(Action::FormatSelection);
+        assert_toast(&app, "Select text to format first");
+        assert!(app.pending_lsp.is_empty());
+    }
+
+    #[test]
+    fn lsp_actions_report_missing_active_file_and_missing_path() {
+        let temp = workspace_fixture();
+        let (mut app, _rx) = new_app(temp.path(), Config::default(), (120, 30));
+
+        app.handle_action(Action::FindReferences);
+        assert_toast(&app, "No active file for references");
+        app.handle_action(Action::ShowDocumentSymbols);
+        assert_toast(&app, "No active file for document symbols");
+        app.handle_action(Action::GoToDefinition);
+        assert_toast(&app, "No active file for navigation");
+        app.handle_action(Action::GoToDeclaration);
+        assert_toast(&app, "No active file for navigation");
+
+        app.tabs.push(Tab::new(Document::untitled()));
+        app.active_tab = Some(0);
+        app.handle_action(Action::FindReferences);
+        assert_toast(&app, "Save the file before finding references");
+        app.handle_action(Action::ShowDocumentSymbols);
+        assert_toast(&app, "Save the file before showing document symbols");
+        app.handle_action(Action::GoToDefinition);
+        assert_toast(&app, "Save the file before navigation");
+        app.handle_action(Action::GoToDeclaration);
+        assert_toast(&app, "Save the file before navigation");
+    }
+
+    #[test]
+    fn formatting_result_rejects_invalid_ranges_and_unapplicable_edits() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("sample.txt");
+        fs::write(&path, "let x=1;\nfn main() {}\n").unwrap();
+        let (mut app, _rx) = new_app(temp.path(), Config::default(), (120, 30));
+        app.open_file(&path);
+        let original = app.active_tab().unwrap().document.text();
+        let key = kurode_review::normalize_path_key(&path);
+
+        let inject_formatting = |app: &mut App, id: u64, edits: Vec<LspTextEdit>| {
+            let revision = app.active_tab().unwrap().document.buffer().revision();
+            app.pending_lsp.insert(
+                id,
+                PendingLspRequest::Formatting {
+                    path_key: key.clone(),
+                    revision,
+                },
+            );
+            app.handle_lsp_event(LspEvent::FormattingResult {
+                request_id: id,
+                edits,
+            });
+        };
+        let edit = |start_line: u32, start_char: u32, end_line: u32, end_char: u32, text: &str| {
+            LspTextEdit {
+                range: LspRange {
+                    start: LspPosition {
+                        line: start_line,
+                        character: start_char,
+                    },
+                    end: LspPosition {
+                        line: end_line,
+                        character: end_char,
+                    },
+                },
+                new_text: text.to_owned(),
+            }
+        };
+
+        inject_formatting(&mut app, 810, vec![edit(0, 4, 0, 2, "X")]);
+        assert_toast(&app, "Formatting failed: invalid edit range");
+        assert_eq!(app.active_tab().unwrap().document.text(), original);
+
+        inject_formatting(&mut app, 811, vec![edit(99, 0, 99, 1, "X")]);
+        assert_toast(&app, "Formatting failed: invalid edit range");
+        assert_eq!(app.active_tab().unwrap().document.text(), original);
+
+        inject_formatting(&mut app, 812, vec![edit(0, 0, 0, 999, "X")]);
+        assert_toast(&app, "Formatting failed: invalid edit range");
+        assert_eq!(app.active_tab().unwrap().document.text(), original);
+
+        inject_formatting(
+            &mut app,
+            813,
+            vec![edit(0, 0, 0, 4, "AAA"), edit(0, 3, 0, 6, "BBB")],
+        );
+        assert_toast(&app, "Formatting failed: invalid edit range");
+        assert_eq!(app.active_tab().unwrap().document.text(), original);
+
+        inject_formatting(
+            &mut app,
+            814,
+            vec![edit(0, 0, 0, 0, "A"), edit(0, 0, 0, 2, "BB")],
+        );
+        assert_toast(&app, "Formatting failed: invalid edit range");
+        assert_eq!(app.active_tab().unwrap().document.text(), original);
+
+        inject_formatting(&mut app, 815, vec![edit(0, 0, 0, 3, "let")]);
+        assert_toast(&app, "Formatting failed: edits could not be applied");
+        assert!(
+            !app.toast
+                .as_ref()
+                .is_some_and(|toast| toast.message.contains("Already formatted"))
+        );
+        assert_eq!(app.active_tab().unwrap().document.text(), original);
+    }
+
+    #[test]
+    fn formatting_success_refreshes_find_matches() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("sample.txt");
+        fs::write(&path, "let x=1;\n").unwrap();
+        let (mut app, _rx) = new_app(temp.path(), Config::default(), (120, 30));
+        app.open_file(&path);
+        app.handle_action(Action::OpenFind);
+        press(&mut app, KeyCode::Char('1'), KeyModifiers::NONE);
+        assert_eq!(app.find.as_ref().unwrap().matches.len(), 1);
+        assert_eq!(
+            app.find.as_ref().unwrap().matches[0].start,
+            Position::new(0, 6)
+        );
+        let revision = app.active_tab().unwrap().document.buffer().revision();
+        let key = kurode_review::normalize_path_key(&path);
+        app.pending_lsp.insert(
+            820,
+            PendingLspRequest::Formatting {
+                path_key: key,
+                revision,
+            },
+        );
+        app.handle_lsp_event(LspEvent::FormattingResult {
+            request_id: 820,
+            edits: vec![LspTextEdit {
+                range: LspRange {
+                    start: LspPosition {
+                        line: 0,
+                        character: 0,
+                    },
+                    end: LspPosition {
+                        line: 0,
+                        character: 8,
+                    },
+                },
+                new_text: "let x = 1;".to_owned(),
+            }],
+        });
+        assert_eq!(app.active_tab().unwrap().document.text(), "let x = 1;\n");
+        assert_toast(&app, "Formatted sample.txt");
+        let find = app.find.as_ref().expect("find stays open");
+        assert_eq!(find.matches.len(), 1);
+        assert_eq!(find.matches[0].start, Position::new(0, 8));
+        assert_eq!(find.matches[0].end, Position::new(0, 9));
+    }
+
+    #[test]
+    fn find_mode_blocks_editing_lsp_chords_but_keeps_global_shortcuts() {
+        let temp = workspace_fixture();
+        let (mut app, _rx) = new_app(temp.path(), Config::default(), (120, 30));
+        app.open_file(temp.path().join("src/main.rs"));
+        let original = app.active_tab().unwrap().document.text();
+        press(&mut app, KeyCode::Char('f'), KeyModifiers::CONTROL);
+        assert!(app.find.is_some());
+
+        for (code, modifiers) in [
+            (KeyCode::Char('t'), KeyModifiers::CONTROL),
+            (
+                KeyCode::Char('i'),
+                KeyModifiers::CONTROL | KeyModifiers::SHIFT,
+            ),
+            (
+                KeyCode::Char('o'),
+                KeyModifiers::CONTROL | KeyModifiers::SHIFT,
+            ),
+            (KeyCode::F(12), KeyModifiers::SHIFT),
+            (KeyCode::F(12), KeyModifiers::CONTROL),
+        ] {
+            press(&mut app, code, modifiers);
+            assert_eq!(app.active_tab().unwrap().document.text(), original);
+            assert!(app.palette.is_none());
+            assert!(app.find.is_some());
+        }
+
+        press(
+            &mut app,
+            KeyCode::Char('p'),
+            KeyModifiers::CONTROL | KeyModifiers::SHIFT,
+        );
+        assert_eq!(
+            app.palette.as_ref().map(|palette| palette.mode),
+            Some(PaletteMode::Commands)
+        );
+        press(&mut app, KeyCode::Esc, KeyModifiers::NONE);
+        assert!(app.palette.is_none());
+        assert!(app.find.is_some());
+
+        press(&mut app, KeyCode::Char('q'), KeyModifiers::CONTROL);
+        assert!(app.should_quit());
+        app.should_quit = false;
+    }
+
+    fn mock_cpp_languages() -> LanguagesConfig {
+        LanguagesConfig::parse(
+            r#"
+            [languages.cpp]
+            extensions = ["h", "c", "cpp"]
+            root_markers = []
+            lsp = { cmd = "mock-lsp", args = [] }
+            "#,
+        )
+        .unwrap()
+    }
+
+    fn install_language_id_mock_lsp(app: &mut App) -> Arc<Mutex<Vec<Value>>> {
+        use kurode_lsp::mock::response;
+        let log: Arc<Mutex<Vec<Value>>> = Arc::new(Mutex::new(Vec::new()));
+        let handler_log = log.clone();
+        app.register_mock_lsp(
+            "mock-lsp",
+            Arc::new(move |conn: kurode_lsp::MockServerConn| {
+                while let Some(message) = conn.recv() {
+                    if let Ok(mut guard) = handler_log.lock() {
+                        guard.push(message.clone());
+                    }
+                    let method = message
+                        .get("method")
+                        .and_then(Value::as_str)
+                        .unwrap_or_default();
+                    let id = message.get("id").cloned();
+                    match method {
+                        "initialize" => {
+                            if let Some(id) = id {
+                                conn.send(response(id, json!({"capabilities": {}})));
+                            }
+                        }
+                        "shutdown" => {
+                            if let Some(id) = id {
+                                conn.send(response(id, Value::Null));
+                            }
+                        }
+                        "exit" => return,
+                        _ => {}
+                    }
+                }
+            }),
+        );
+        log
+    }
+
+    fn did_open_language_ids(log: &Arc<Mutex<Vec<Value>>>, file_name: &str) -> Vec<String> {
+        log.lock()
+            .unwrap()
+            .iter()
+            .filter(|entry| {
+                entry.get("method").and_then(Value::as_str) == Some("textDocument/didOpen")
+                    && entry
+                        .pointer("/params/textDocument/uri")
+                        .and_then(Value::as_str)
+                        .is_some_and(|uri| uri.ends_with(file_name))
+            })
+            .filter_map(|entry| {
+                entry
+                    .pointer("/params/textDocument/languageId")
+                    .and_then(Value::as_str)
+                    .map(str::to_owned)
+            })
+            .collect()
+    }
+
+    fn pump_lsp_log_until(
+        app: &mut App,
+        rx: &mut mpsc::UnboundedReceiver<LspEvent>,
+        predicate: impl Fn(&Arc<Mutex<Vec<Value>>>) -> bool,
+        log: &Arc<Mutex<Vec<Value>>>,
+    ) {
+        let deadline = Instant::now() + Duration::from_secs(8);
+        loop {
+            while let Ok(event) = rx.try_recv() {
+                app.handle_lsp_event(event);
+            }
+            if predicate(log) {
+                return;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "mock LSP log condition was not reached in time"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    #[test]
+    fn header_files_send_c_or_cpp_language_id_on_open_and_reload() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().to_path_buf();
+        let config_dir = default_test_config_dir(&root);
+        let (mut app, _term_rx, mut lsp_rx) = new_app_m4(
+            &root,
+            shell_only_config(),
+            mock_cpp_languages(),
+            &config_dir,
+            (120, 32),
+        );
+        let log = install_language_id_mock_lsp(&mut app);
+
+        let c_header = root.join("live.h");
+        let c_source = root.join("live.c");
+        fs::write(&c_header, "int run(void);\n").unwrap();
+        fs::write(&c_source, "int run(void) { return 0; }\n").unwrap();
+        app.open_file(&c_header);
+        pump_lsp_log_until(
+            &mut app,
+            &mut lsp_rx,
+            |log| !did_open_language_ids(log, "live.h").is_empty(),
+            &log,
+        );
+        assert_eq!(did_open_language_ids(&log, "live.h"), vec!["c".to_owned()]);
+
+        let cpp_header = root.join("plain.h");
+        fs::write(&cpp_header, "struct S {};\n").unwrap();
+        app.open_file(&cpp_header);
+        pump_lsp_log_until(
+            &mut app,
+            &mut lsp_rx,
+            |log| !did_open_language_ids(log, "plain.h").is_empty(),
+            &log,
+        );
+        assert_eq!(
+            did_open_language_ids(&log, "plain.h"),
+            vec!["cpp".to_owned()]
+        );
+
+        app.handle_action(Action::TabSelect(0));
+        assert_eq!(
+            app.active_tab().unwrap().document.path().unwrap(),
+            c_header.as_path()
+        );
+
+        // Removing the sibling .c makes reload switch the header to C++ and
+        // re-open the LSP document with the updated languageId.
+        fs::remove_file(&c_source).unwrap();
+        fs::write(&c_header, "int run(void);\n// reload\n").unwrap();
+        app.handle_review_event(ReviewEvent::FilesChanged(vec![c_header.clone()]));
+        assert_eq!(app.active_tab().unwrap().document.language(), Language::Cpp);
+        assert_eq!(
+            app.active_tab().unwrap().syntax.language(),
+            SyntaxLanguage::Cpp
+        );
+        pump_lsp_log_until(
+            &mut app,
+            &mut lsp_rx,
+            |log| did_open_language_ids(log, "live.h").len() == 2,
+            &log,
+        );
+        assert_eq!(
+            did_open_language_ids(&log, "live.h"),
+            vec!["c".to_owned(), "cpp".to_owned()]
+        );
+        assert!(log.lock().unwrap().iter().any(|entry| {
+            entry.get("method").and_then(Value::as_str) == Some("textDocument/didClose")
+        }));
+
+        // Recreating the sibling .c switches back to C on reload.
+        fs::write(&c_source, "int run(void) { return 0; }\n").unwrap();
+        fs::write(&c_header, "int run(void);\n// reload again\n").unwrap();
+        app.handle_review_event(ReviewEvent::FilesChanged(vec![c_header.clone()]));
+        assert_eq!(app.active_tab().unwrap().document.language(), Language::C);
+        assert_eq!(
+            app.active_tab().unwrap().syntax.language(),
+            SyntaxLanguage::C
+        );
+        pump_lsp_log_until(
+            &mut app,
+            &mut lsp_rx,
+            |log| did_open_language_ids(log, "live.h").len() == 3,
+            &log,
+        );
+        assert_eq!(
+            did_open_language_ids(&log, "live.h"),
+            vec!["c".to_owned(), "cpp".to_owned(), "c".to_owned()]
+        );
+        app.shutdown_services();
+    }
+
+    #[test]
+    fn tab_invalidate_syntax_rebuilds_when_language_changes() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        let header = root.join("switch.h");
+        fs::write(&header, "int f(void);\n").unwrap();
+        let mut tab = Tab::new(Document::open(&header).unwrap());
+        assert_eq!(tab.document.language(), Language::Cpp);
+        assert_eq!(tab.syntax.language(), SyntaxLanguage::Cpp);
+        tab.syntax.invalidate();
+        tab.invalidate_syntax();
+        assert_eq!(tab.syntax.language(), SyntaxLanguage::Cpp);
+
+        fs::write(root.join("switch.c"), "int f(void) { return 0; }\n").unwrap();
+        let mut document = tab.document.clone();
+        document.replace_normalized_clean("int f(void);\n", LineEnding::Lf);
+        tab.document = document;
+        assert_eq!(tab.document.language(), Language::C);
+        tab.invalidate_syntax();
+        assert_eq!(tab.syntax.language(), SyntaxLanguage::C);
     }
 }

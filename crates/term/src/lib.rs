@@ -12,8 +12,10 @@ mod error;
 mod event;
 mod manager;
 mod notification;
+mod osc_metadata;
 mod process_tree;
 mod query;
+mod search;
 mod session;
 mod types;
 
@@ -24,8 +26,10 @@ pub use command::{
 pub use error::TermError;
 pub use event::{SessionId, TerminalEvent};
 pub use manager::TerminalManager;
+pub use osc_metadata::{OscMetadataScanner, TerminalMetadata, parse_osc7_cwd};
 pub use session::{SpawnOptions, TerminalSession, bracketed_paste, format_paste};
 pub use types::{
-    CursorShape, ExitInfo, RgbColor, SnapCell, SnapCursor, SnapFlags, TermPalette, TerminalModes,
+    CursorShape, ExitInfo, ProgressState, RgbColor, ShellIntegration, SnapCell, SnapCursor,
+    SnapFlags, SnapHyperlink, TermPalette, TerminalModes, TerminalProgress, TerminalSearchMatch,
     TerminalSnapshot,
 };

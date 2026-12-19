@@ -32,6 +32,10 @@ pub struct LanguageConfig {
     /// is not installed (for example `pyright-langserver` for Python).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub fallbacks: Vec<LspServerConfig>,
+    /// Optional language-id overrides keyed by extension (or `"*"` for the
+    /// default) contributed by extensions or `languages.toml`.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub language_ids: BTreeMap<String, String>,
 }
 
 impl LanguageConfig {
@@ -71,6 +75,7 @@ impl LanguagesConfig {
                 root_markers: vec!["Cargo.toml".to_owned()],
                 lsp: server("rust-analyzer", &[]),
                 fallbacks: Vec::new(),
+                language_ids: BTreeMap::new(),
             },
         );
         languages.insert(
@@ -85,6 +90,7 @@ impl LanguagesConfig {
                 root_markers: vec!["tsconfig.json".to_owned(), "package.json".to_owned()],
                 lsp: server("typescript-language-server", &["--stdio"]),
                 fallbacks: Vec::new(),
+                language_ids: BTreeMap::new(),
             },
         );
         languages.insert(
@@ -99,6 +105,7 @@ impl LanguagesConfig {
                 root_markers: vec!["package.json".to_owned(), "jsconfig.json".to_owned()],
                 lsp: server("typescript-language-server", &["--stdio"]),
                 fallbacks: Vec::new(),
+                language_ids: BTreeMap::new(),
             },
         );
         languages.insert(
@@ -115,28 +122,7 @@ impl LanguagesConfig {
                     cmd: "pyright-langserver".to_owned(),
                     args: vec!["--stdio".to_owned()],
                 }],
-            },
-        );
-        languages.insert(
-            "cpp".to_owned(),
-            LanguageConfig {
-                extensions: vec![
-                    "c".to_owned(),
-                    "h".to_owned(),
-                    "cpp".to_owned(),
-                    "hpp".to_owned(),
-                    "cc".to_owned(),
-                    "cxx".to_owned(),
-                    "hh".to_owned(),
-                    "hxx".to_owned(),
-                ],
-                root_markers: vec![
-                    "compile_commands.json".to_owned(),
-                    "CMakeLists.txt".to_owned(),
-                    ".clangd".to_owned(),
-                ],
-                lsp: server("clangd", &["--background-index"]),
-                fallbacks: Vec::new(),
+                language_ids: BTreeMap::new(),
             },
         );
         Self { languages }
@@ -150,7 +136,7 @@ impl LanguagesConfig {
                 message: error.to_string(),
             })?;
         let mut merged = Self::builtin();
-        merged.overlay(overlay);
+        merged.overlay(overlay)?;
         merged.validate()?;
         Ok(merged)
     }
@@ -158,19 +144,41 @@ impl LanguagesConfig {
     /// Merge an overlay on top of this matrix. Existing languages are matched
     /// case-insensitively and keep their extensions/root markers when the
     /// overlay omits them. New language keys are normalized to lowercase.
-    pub fn overlay(&mut self, overlay: LanguagesConfig) {
+    ///
+    /// Validation failures leave `self` unchanged.
+    pub fn overlay(&mut self, overlay: LanguagesConfig) -> Result<(), ConfigError> {
+        let mut seen_names: BTreeSet<String> = BTreeSet::new();
+        for name in overlay.languages.keys() {
+            let normalized_name = name.trim().to_lowercase();
+            if normalized_name.is_empty() {
+                return Err(ConfigError::Invalid(
+                    "language names in languages.toml must not be empty".to_owned(),
+                ));
+            }
+            if !seen_names.insert(normalized_name.clone()) {
+                return Err(ConfigError::Invalid(format!(
+                    "duplicate language name '{name}' in overlay (names are case-insensitive)"
+                )));
+            }
+        }
+
+        let mut candidate = self.clone();
         for (name, incoming) in overlay.languages {
-            let existing_key = if self.languages.contains_key(&name) {
-                Some(name.clone())
+            let normalized_name = name.trim().to_lowercase();
+            let mut incoming = incoming;
+            incoming.language_ids = normalize_language_ids(&name, incoming.language_ids)?;
+            let existing_key = if candidate.languages.contains_key(&normalized_name) {
+                Some(normalized_name.clone())
             } else {
-                self.languages
+                candidate
+                    .languages
                     .keys()
-                    .find(|key| key.eq_ignore_ascii_case(&name))
+                    .find(|key| key.trim().to_lowercase() == normalized_name)
                     .cloned()
             };
             match existing_key {
                 Some(key) => {
-                    let existing = self
+                    let existing = candidate
                         .languages
                         .get_mut(&key)
                         .expect("matched language key must exist");
@@ -186,12 +194,17 @@ impl LanguagesConfig {
                     if !incoming.fallbacks.is_empty() {
                         existing.fallbacks = incoming.fallbacks;
                     }
+                    if !incoming.language_ids.is_empty() {
+                        existing.language_ids.extend(incoming.language_ids);
+                    }
                 }
                 None => {
-                    self.languages.insert(name.to_lowercase(), incoming);
+                    candidate.languages.insert(normalized_name, incoming);
                 }
             }
         }
+        *self = candidate;
+        Ok(())
     }
 
     /// Validate semantic constraints of every language entry.
@@ -258,6 +271,23 @@ impl LanguagesConfig {
                     )));
                 }
             }
+            for (key, value) in &language.language_ids {
+                if normalize_language_id_key(key) != *key || key.chars().any(char::is_whitespace) {
+                    return Err(ConfigError::Invalid(format!(
+                        "language '{name}' language_ids key '{key}' must be lowercase without a leading '.'"
+                    )));
+                }
+                if key != "*" && !own_extensions.contains(key) {
+                    return Err(ConfigError::Invalid(format!(
+                        "language '{name}' language_ids key '{key}' must be '*' or one of its declared extensions"
+                    )));
+                }
+                if value.is_empty() || value.chars().any(char::is_whitespace) {
+                    return Err(ConfigError::Invalid(format!(
+                        "language '{name}' has an empty or whitespace-containing language id for extension '{key}'"
+                    )));
+                }
+            }
         }
         Ok(())
     }
@@ -295,9 +325,54 @@ fn normalize_extension(extension: &str) -> String {
         .to_ascii_lowercase()
 }
 
+fn normalize_language_id_key(key: &str) -> String {
+    let trimmed = key.trim();
+    if trimmed == "*" {
+        return "*".to_owned();
+    }
+    trimmed.trim_start_matches('.').to_ascii_lowercase()
+}
+
+fn normalize_language_ids(
+    language: &str,
+    ids: BTreeMap<String, String>,
+) -> Result<BTreeMap<String, String>, ConfigError> {
+    let mut normalized = BTreeMap::new();
+    for (key, value) in ids {
+        let normalized_key = normalize_language_id_key(&key);
+        if normalized_key.is_empty() || normalized_key.chars().any(char::is_whitespace) {
+            return Err(ConfigError::Invalid(format!(
+                "language '{language}' has an invalid language_ids key '{key}'"
+            )));
+        }
+        let value = value.trim().to_owned();
+        if value.is_empty() || value.chars().any(char::is_whitespace) {
+            return Err(ConfigError::Invalid(format!(
+                "language '{language}' has an invalid language id '{value}' for key '{key}'"
+            )));
+        }
+        if normalized.insert(normalized_key.clone(), value).is_some() {
+            return Err(ConfigError::Invalid(format!(
+                "language '{language}' has duplicate language_ids key '{normalized_key}' after normalization"
+            )));
+        }
+    }
+    Ok(normalized)
+}
+
 /// Load an optional `languages.toml` from `config_dir`, falling back to the
 /// built-in matrix when the file is absent.
 pub fn load_languages(config_dir: &Path) -> Result<LanguagesConfig, ConfigError> {
+    load_languages_with_base(config_dir, LanguagesConfig::builtin())
+}
+
+/// Load an optional `languages.toml` from `config_dir` on top of `base`.
+///
+/// When the file is absent the validated `base` is returned unchanged.
+pub fn load_languages_with_base(
+    config_dir: &Path,
+    base: LanguagesConfig,
+) -> Result<LanguagesConfig, ConfigError> {
     let path = config_dir.join(LANGUAGES_FILE_NAME);
     match fs::read_to_string(&path) {
         Ok(text) => {
@@ -306,15 +381,14 @@ pub fn load_languages(config_dir: &Path) -> Result<LanguagesConfig, ConfigError>
                     path: path.clone(),
                     message: error.to_string(),
                 })?;
-            let mut merged = LanguagesConfig::builtin();
-            merged.overlay(overlay);
+            let mut merged = base;
+            merged.overlay(overlay)?;
             merged.validate()?;
             Ok(merged)
         }
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            let languages = LanguagesConfig::builtin();
-            languages.validate()?;
-            Ok(languages)
+            base.validate()?;
+            Ok(base)
         }
         Err(source) => Err(ConfigError::Io { path, source }),
     }
@@ -362,7 +436,28 @@ mod tests {
             vec!["basedpyright-langserver", "pyright-langserver"]
         );
 
-        let (name, cpp) = languages
+        assert!(
+            languages
+                .language_for_path(Path::new("native/main.cpp"))
+                .is_none(),
+            "C/C++ mappings are contributed by extensions, not the built-in matrix"
+        );
+        let mut with_cpp = LanguagesConfig::builtin();
+        with_cpp
+            .overlay(
+                LanguagesConfig::parse(
+                    r#"
+                [languages.cpp]
+                extensions = ["c", "h", "cpp", "hpp", "cc", "cxx", "hh", "hxx"]
+                root_markers = ["compile_commands.json", "CMakeLists.txt", ".clangd"]
+                lsp = { cmd = "clangd", args = ["--background-index"] }
+                "#,
+                )
+                .unwrap(),
+            )
+            .unwrap();
+        with_cpp.validate().unwrap();
+        let (name, cpp) = with_cpp
             .language_for_path(Path::new("native/main.cpp"))
             .unwrap();
         assert_eq!(name, "cpp");
@@ -372,6 +467,224 @@ mod tests {
                 .language_for_path(Path::new("notes.txt"))
                 .is_none()
         );
+    }
+
+    #[test]
+    fn language_ids_overlay_merges_and_validates() {
+        let mut languages = LanguagesConfig::builtin();
+        let mut first = LanguagesConfig::default();
+        first.languages.insert(
+            "cpp".to_owned(),
+            LanguageConfig {
+                extensions: vec!["cpp".to_owned(), "h".to_owned()],
+                root_markers: vec!["CMakeLists.txt".to_owned()],
+                lsp: None,
+                fallbacks: Vec::new(),
+                language_ids: BTreeMap::from([
+                    ("*".to_owned(), "cpp".to_owned()),
+                    ("h".to_owned(), "cpp".to_owned()),
+                ]),
+            },
+        );
+        languages.overlay(first).unwrap();
+        assert_eq!(languages.language("cpp").unwrap().language_ids["*"], "cpp");
+
+        let parsed = LanguagesConfig::parse(
+            r#"
+            [languages.cpp]
+            extensions = ["cpp", "h", "c"]
+            [languages.cpp.language_ids]
+            "h" = "c"
+            "c" = "c"
+            "#,
+        )
+        .unwrap();
+        let ids = &parsed.language("cpp").unwrap().language_ids;
+        assert_eq!(ids["h"], "c");
+        assert_eq!(ids["c"], "c");
+
+        let mut overlaid = languages;
+        overlaid.overlay(parsed).unwrap();
+        let ids = &overlaid.language("cpp").unwrap().language_ids;
+        assert_eq!(
+            ids["*"], "cpp",
+            "unspecified keys from earlier layers are preserved"
+        );
+        assert_eq!(ids["h"], "c", "later overlay wins for overlapping keys");
+
+        for bad in [
+            r#"[languages.cpp]
+               extensions = ["cpp"]
+               [languages.cpp.language_ids]
+               "" = "cpp""#,
+            r#"[languages.cpp]
+               extensions = ["cpp"]
+               [languages.cpp.language_ids]
+               "cpp" = "  ""#,
+        ] {
+            let parsed = LanguagesConfig::parse(bad);
+            assert!(matches!(parsed, Err(ConfigError::Invalid(_))));
+        }
+    }
+
+    #[test]
+    fn overlay_normalizes_language_ids_keys_and_values() {
+        let parsed = LanguagesConfig::parse(
+            r#"
+            [languages.moon]
+            extensions = ["moon"]
+            [languages.moon.language_ids]
+            " .MOON " = " moon-id "
+            "*" = " moon "
+            "#,
+        )
+        .unwrap();
+        let ids = &parsed.language("moon").unwrap().language_ids;
+        assert_eq!(
+            ids.get("moon").map(String::as_str),
+            Some("moon-id"),
+            "key is trimmed, stripped of leading dots and lowercased; value is trimmed: {ids:?}"
+        );
+        assert_eq!(ids.get("*").map(String::as_str), Some("moon"));
+        assert!(!ids.contains_key(" .MOON "));
+        assert!(!ids.contains_key(".moon"));
+
+        let mut base = LanguagesConfig::builtin();
+        let mut overlay = LanguagesConfig {
+            languages: BTreeMap::new(),
+        };
+        overlay.languages.insert(
+            "Moon".to_owned(),
+            LanguageConfig {
+                extensions: vec!["moon".to_owned()],
+                language_ids: BTreeMap::from([
+                    (".Moon".to_owned(), " moon-id ".to_owned()),
+                    ("*".to_owned(), "moon".to_owned()),
+                ]),
+                ..Default::default()
+            },
+        );
+        base.overlay(overlay).unwrap();
+        let moon = base.language("moon").unwrap();
+        assert_eq!(moon.language_ids["moon"], "moon-id");
+        assert_eq!(moon.language_ids["*"], "moon");
+    }
+
+    #[test]
+    fn overlay_rejects_case_insensitive_duplicate_languages_without_mutation() {
+        let mut base = LanguagesConfig::builtin();
+        let before = base.clone();
+        let mut overlay = LanguagesConfig {
+            languages: BTreeMap::new(),
+        };
+        overlay.languages.insert(
+            "MyLang".to_owned(),
+            LanguageConfig {
+                extensions: vec!["my".to_owned()],
+                ..Default::default()
+            },
+        );
+        overlay.languages.insert(
+            " mylang ".to_owned(),
+            LanguageConfig {
+                extensions: vec!["mylang".to_owned()],
+                ..Default::default()
+            },
+        );
+        let error = base.overlay(overlay).unwrap_err();
+        assert!(matches!(error, ConfigError::Invalid(_)), "{error}");
+        assert_eq!(
+            base, before,
+            "failed overlay must not partially modify the base matrix"
+        );
+
+        let parsed = LanguagesConfig::parse(
+            r#"
+            [languages.MyLang]
+            extensions = ["my"]
+            [languages.mylang]
+            extensions = ["mylang"]
+            "#,
+        );
+        assert!(matches!(parsed, Err(ConfigError::Invalid(_))));
+    }
+
+    #[test]
+    fn overlay_rejects_invalid_language_ids_without_mutation() {
+        let invalid_maps = [
+            (
+                "duplicate normalized keys",
+                vec![("H", "cpp"), (" h ", "cpp")],
+            ),
+            ("internal whitespace value", vec![("h", "c pp")]),
+            ("dot-only key", vec![(".", "cpp")]),
+            ("whitespace key", vec![("   ", "cpp")]),
+        ];
+        for (label, entries) in invalid_maps {
+            let mut base = LanguagesConfig::builtin();
+            let before = base.clone();
+            let mut overlay = LanguagesConfig {
+                languages: BTreeMap::new(),
+            };
+            overlay.languages.insert(
+                "cpp".to_owned(),
+                LanguageConfig {
+                    extensions: vec!["cpp".to_owned(), "h".to_owned()],
+                    language_ids: entries
+                        .into_iter()
+                        .map(|(key, value)| (key.to_owned(), value.to_owned()))
+                        .collect(),
+                    ..Default::default()
+                },
+            );
+            let error = base.overlay(overlay).unwrap_err();
+            assert!(matches!(error, ConfigError::Invalid(_)), "{label}: {error}");
+            assert_eq!(base, before, "{label}: base must stay untouched");
+        }
+    }
+
+    #[test]
+    fn validate_rejects_noncanonical_or_undeclared_language_ids() {
+        for (label, key, value) in [
+            ("uppercase key", "RS", "rust"),
+            ("leading dot key", ".rs", "rust"),
+            ("padded key", " rs ", "rust"),
+            ("uppercase key with declared extension", "Rs", "rust"),
+            ("value with outer whitespace", "rs", " rust "),
+            ("value with inner whitespace", "rs", "rust id"),
+            ("empty value", "rs", ""),
+            ("undeclared extension key", "txt", "plaintext"),
+            ("empty key", "", "rust"),
+        ] {
+            let mut languages = LanguagesConfig::builtin();
+            languages
+                .languages
+                .get_mut("rust")
+                .unwrap()
+                .language_ids
+                .insert(key.to_owned(), value.to_owned());
+            let error = languages.validate().unwrap_err();
+            assert!(
+                matches!(error, ConfigError::Invalid(_)),
+                "{label} ({key:?} = {value:?}): {error}"
+            );
+        }
+
+        let mut languages = LanguagesConfig::builtin();
+        language_ids_mut(&mut languages, "rust").insert("*".to_owned(), "rust".to_owned());
+        language_ids_mut(&mut languages, "rust").insert("rs".to_owned(), "rust".to_owned());
+        languages.validate().unwrap();
+    }
+
+    fn language_ids_mut<'a>(
+        languages: &'a mut LanguagesConfig,
+        name: &str,
+    ) -> &'a mut BTreeMap<String, String> {
+        &mut languages
+            .languages
+            .get_mut(name)
+            .expect("language exists")
+            .language_ids
     }
 
     #[test]
@@ -483,6 +796,7 @@ mod tests {
                 root_markers: vec!["Cargo.toml".to_owned()],
                 lsp: None,
                 fallbacks: Vec::new(),
+                language_ids: BTreeMap::new(),
             },
         );
         let error = languages.validate().unwrap_err();
@@ -502,6 +816,7 @@ mod tests {
                 root_markers: vec!["Cargo.toml".to_owned()],
                 lsp: None,
                 fallbacks: Vec::new(),
+                language_ids: BTreeMap::new(),
             },
         );
         let exact = languages.language("Rust").unwrap();

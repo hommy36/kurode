@@ -114,6 +114,41 @@ pub fn explorer_activity_icon(style: IconStyle) -> &'static str {
     }
 }
 
+pub fn source_control_activity_icon(style: IconStyle) -> &'static str {
+    match style {
+        IconStyle::NerdFont => "",
+        IconStyle::Ascii => "G",
+    }
+}
+
+pub fn git_branch_icon(style: IconStyle) -> &'static str {
+    match style {
+        IconStyle::NerdFont => "",
+        IconStyle::Ascii => "git",
+    }
+}
+
+pub fn scm_refresh_icon(style: IconStyle) -> &'static str {
+    match style {
+        IconStyle::NerdFont => "󰑓",
+        IconStyle::Ascii => "R",
+    }
+}
+
+pub fn scm_stage_icon(style: IconStyle) -> &'static str {
+    match style {
+        IconStyle::NerdFont => "+",
+        IconStyle::Ascii => "+",
+    }
+}
+
+pub fn scm_unstage_icon(style: IconStyle) -> &'static str {
+    match style {
+        IconStyle::NerdFont => "−",
+        IconStyle::Ascii => "-",
+    }
+}
+
 pub fn dock_new_icon(style: IconStyle) -> &'static str {
     match style {
         IconStyle::NerdFont => "󰐕",

@@ -16,6 +16,9 @@ crossterm.workspace = true
 futures-util.workspace = true
 kurode-config = { path = "../config" }
 kurode-core = { path = "../core" }
+kurode-ext-cmake = { path = "../../extensions/cmake" }
+kurode-ext-cpp = { path = "../../extensions/cpp" }
+kurode-extension = { path = "../extension" }
 kurode-lsp = { path = "../lsp" }
 kurode-plugin = { path = "../plugin" }
 kurode-review = { path = "../review" }

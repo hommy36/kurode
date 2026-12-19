@@ -28,6 +28,13 @@ const DEFAULT_TERMINAL_BG: RgbColor = RgbColor::new(0x0c, 0x0c, 0x0c);
 /// Neutral fallback RGB for `"reset"` terminal foreground/cursor tokens.
 const DEFAULT_TERMINAL_FG: RgbColor = RgbColor::new(0xc0, 0xc0, 0xc0);
 
+/// Minimum WCAG AA contrast ratio for secondary/muted text on a background.
+const MIN_TEXT_CONTRAST: f32 = 4.5;
+/// Shared luminance threshold above which a background is treated as light.
+const LIGHT_BACKGROUND_THRESHOLD: f32 = 0.5;
+/// Number of RGB blend steps used to approach an accessible muted color.
+const MUTED_BLEND_STEPS: u32 = 64;
+
 /// Metadata for a built-in theme shown in the Theme Picker.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct BuiltinThemeInfo {
@@ -202,7 +209,7 @@ impl Theme {
             accent_cyan: rgb(0x7d, 0xcf, 0xff),
             syn_keyword: rgb(0xbb, 0x9a, 0xf7),
             syn_string: rgb(0x9e, 0xce, 0x6a),
-            syn_comment: rgb(0x56, 0x5f, 0x89),
+            syn_comment: rgb(0x7d, 0x86, 0xad),
             syn_type: rgb(0x2a, 0xc3, 0xde),
             syn_function: rgb(0x7a, 0xa2, 0xf7),
             syn_number: rgb(0xff, 0x9e, 0x64),
@@ -780,21 +787,22 @@ impl Theme {
     /// Whether the theme's main background reads as light.
     pub fn is_light(&self) -> bool {
         match color_luminance(self.bg_editor) {
-            Some(luminance) => luminance > 0.55,
-            None => color_luminance(self.fg_primary).is_some_and(|luminance| luminance < 0.5),
+            Some(luminance) => is_light_luminance(luminance),
+            None => color_luminance(self.fg_primary)
+                .is_some_and(|luminance| luminance < LIGHT_BACKGROUND_THRESHOLD),
         }
     }
 
     /// Readable foreground color to draw on top of `background`.
     pub fn contrast_text_color(&self, background: Color) -> Color {
         let background_is_light = match color_luminance(background) {
-            Some(luminance) => luminance > 0.5,
+            Some(luminance) => is_light_luminance(luminance),
             None => self.is_light(),
         };
+        let editor_luminance = color_luminance(self.bg_editor);
         let editor_is_dark =
-            color_luminance(self.bg_editor).is_some_and(|luminance| luminance < 0.5);
-        let editor_is_light =
-            color_luminance(self.bg_editor).is_some_and(|luminance| luminance > 0.5);
+            editor_luminance.is_some_and(|luminance| luminance < LIGHT_BACKGROUND_THRESHOLD);
+        let editor_is_light = editor_luminance.is_some_and(is_light_luminance);
         if background_is_light {
             if editor_is_dark {
                 self.bg_editor
@@ -807,6 +815,126 @@ impl Theme {
             Color::Rgb(0xf5, 0xf5, 0xf5)
         }
     }
+
+    /// Returns `fg_muted` adjusted for readable contrast on `background`.
+    ///
+    /// Transparent (`Color::Reset`) backgrounds return `fg_muted` unchanged.
+    /// When the WCAG contrast ratio is below 4.5:1, the color is blended in
+    /// RGB space toward `fg_bright` on dark backgrounds or toward a darker
+    /// foreground (`fg_primary` / `fg_bright` / black) on light backgrounds
+    /// until 4.5:1 is reached or the endpoint is exhausted.
+    pub fn muted_on(&self, background: Color) -> Color {
+        if background == Color::Reset {
+            return self.fg_muted;
+        }
+        let Some(background_luminance) = relative_luminance(background) else {
+            return self.fg_muted;
+        };
+        if contrast_ratio(self.fg_muted, background).is_some_and(|ratio| ratio >= MIN_TEXT_CONTRAST)
+        {
+            return self.fg_muted;
+        }
+        let Some((from_r, from_g, from_b)) = rgb_components(self.fg_muted) else {
+            return self.fg_muted;
+        };
+        let target = self.muted_target(background, background_luminance);
+        let Some((to_r, to_g, to_b)) = rgb_components(target) else {
+            return self.fg_muted;
+        };
+        let mut candidate = self.fg_muted;
+        for step in 1..=MUTED_BLEND_STEPS {
+            candidate = blend_rgb(
+                (from_r, from_g, from_b),
+                (to_r, to_g, to_b),
+                step,
+                MUTED_BLEND_STEPS,
+            );
+            if contrast_ratio(candidate, background).is_some_and(|ratio| ratio >= MIN_TEXT_CONTRAST)
+            {
+                return candidate;
+            }
+        }
+        candidate
+    }
+
+    fn muted_target(&self, background: Color, background_luminance: f32) -> Color {
+        if is_light_luminance(background_luminance) {
+            if is_usable_muted_target(self.fg_primary, background, false) {
+                self.fg_primary
+            } else if is_usable_muted_target(self.fg_bright, background, false) {
+                self.fg_bright
+            } else {
+                Color::Rgb(0, 0, 0)
+            }
+        } else if is_usable_muted_target(self.fg_bright, background, true) {
+            self.fg_bright
+        } else {
+            Color::Rgb(0xff, 0xff, 0xff)
+        }
+    }
+}
+
+fn is_light_luminance(luminance: f32) -> bool {
+    luminance > LIGHT_BACKGROUND_THRESHOLD
+}
+
+fn rgb_components(color: Color) -> Option<(u8, u8, u8)> {
+    match color {
+        Color::Rgb(r, g, b) => Some((r, g, b)),
+        _ => None,
+    }
+}
+
+fn linear_channel(channel: u8) -> f32 {
+    let value = channel as f32 / 255.0;
+    if value <= 0.04045 {
+        value / 12.92
+    } else {
+        ((value + 0.055) / 1.055).powf(2.4)
+    }
+}
+
+fn relative_luminance(color: Color) -> Option<f32> {
+    let (r, g, b) = rgb_components(color)?;
+    Some(0.2126 * linear_channel(r) + 0.7152 * linear_channel(g) + 0.0722 * linear_channel(b))
+}
+
+fn contrast_ratio(foreground: Color, background: Color) -> Option<f32> {
+    let foreground = relative_luminance(foreground)?;
+    let background = relative_luminance(background)?;
+    let (lighter, darker) = if foreground >= background {
+        (foreground, background)
+    } else {
+        (background, foreground)
+    };
+    Some((lighter + 0.05) / (darker + 0.05))
+}
+
+fn is_usable_muted_target(target: Color, background: Color, lighter: bool) -> bool {
+    let Some(target_luminance) = relative_luminance(target) else {
+        return false;
+    };
+    let Some(background_luminance) = relative_luminance(background) else {
+        return false;
+    };
+    let direction_ok = if lighter {
+        target_luminance > background_luminance
+    } else {
+        target_luminance < background_luminance
+    };
+    direction_ok
+        && contrast_ratio(target, background).is_some_and(|ratio| ratio >= MIN_TEXT_CONTRAST)
+}
+
+fn blend_rgb(from: (u8, u8, u8), to: (u8, u8, u8), step: u32, steps: u32) -> Color {
+    let blend = |a: u8, b: u8| -> u8 {
+        ((a as u32 * (steps - step) + b as u32 * step + steps / 2) / steps) as u8
+    };
+    Color::Rgb(
+        blend(from.0, to.0),
+        blend(from.1, to.1),
+        blend(from.2, to.2),
+    )
 }
 
 fn color_luminance(color: Color) -> Option<f32> {
@@ -883,7 +1011,7 @@ fn syntax_palette(name: &str) -> &'static [(&'static str, &'static str)] {
         NORD => &[
             ("syntax.keyword", "#81a1c1"),
             ("syntax.string", "#a3be8c"),
-            ("syntax.comment", "#616e88"),
+            ("syntax.comment", "#8b98b0"),
             ("syntax.type", "#8fbcbb"),
             ("syntax.function", "#88c0d0"),
             ("syntax.number", "#b48ead"),
@@ -925,7 +1053,7 @@ fn syntax_palette(name: &str) -> &'static [(&'static str, &'static str)] {
         CATPPUCCIN_LATTE => &[
             ("syntax.keyword", "#8839ef"),
             ("syntax.string", "#40a02b"),
-            ("syntax.comment", "#9ca0b0"),
+            ("syntax.comment", "#6c6f85"),
             ("syntax.type", "#179299"),
             ("syntax.function", "#1e66f5"),
             ("syntax.number", "#fe640b"),
@@ -939,7 +1067,7 @@ fn syntax_palette(name: &str) -> &'static [(&'static str, &'static str)] {
         _ => &[
             ("syntax.keyword", "#bb9af7"),
             ("syntax.string", "#9ece6a"),
-            ("syntax.comment", "#565f89"),
+            ("syntax.comment", "#7d86ad"),
             ("syntax.type", "#2ac3de"),
             ("syntax.function", "#7aa2f7"),
             ("syntax.number", "#ff9e64"),
@@ -1098,6 +1226,7 @@ mod tests {
         assert_eq!(tokyo.bg_panel, rgb(0x16, 0x16, 0x1e));
         assert_eq!(tokyo.diff_added_bg, rgb(0x1f, 0x2d, 0x28));
         assert_eq!(tokyo.diff_removed_bg, rgb(0x2d, 0x1f, 0x26));
+        assert_eq!(tokyo.syn_comment, rgb(0x7d, 0x86, 0xad));
 
         let mocha = Theme::catppuccin_mocha();
         assert_eq!(mocha.bg_editor, rgb(0x1e, 0x1e, 0x2e));
@@ -1317,6 +1446,119 @@ mod tests {
         assert_ne!(on_amber, latte.accent_amber);
         assert!(color_luminance(on_amber).unwrap() < 0.3);
         assert!(color_luminance(on_selection).unwrap() < 0.3);
+    }
+
+    #[test]
+    fn builtin_muted_and_comment_colors_meet_contrast_targets() {
+        let empty = BTreeMap::new();
+        for info in BUILTIN_THEMES {
+            let theme = Theme::resolve(info.id, &empty).unwrap();
+            for (label, background) in
+                [("bg_editor", theme.bg_editor), ("bg_panel", theme.bg_panel)]
+            {
+                if background == Color::Reset {
+                    continue;
+                }
+                let ratio = contrast_ratio(theme.fg_muted, background)
+                    .unwrap_or_else(|| panic!("{} {label} is not RGB", info.id));
+                assert!(
+                    ratio >= 3.0,
+                    "{} fg_muted on {label} contrast {ratio:.2} < 3.0",
+                    info.id
+                );
+            }
+            assert_eq!(
+                theme.muted_on(Color::Reset),
+                theme.fg_muted,
+                "{} muted_on(Reset)",
+                info.id
+            );
+            if theme.bg_editor != Color::Reset {
+                let ratio = contrast_ratio(theme.syn_comment, theme.bg_editor)
+                    .unwrap_or_else(|| panic!("{} syn_comment is not RGB", info.id));
+                assert!(
+                    ratio >= 3.0,
+                    "{} syn_comment on bg_editor contrast {ratio:.2} < 3.0",
+                    info.id
+                );
+            }
+            for (label, background) in [
+                ("bg_editor", theme.bg_editor),
+                ("bg_panel", theme.bg_panel),
+                ("bg_selection", theme.bg_selection),
+                ("bg_hover", theme.bg_hover),
+            ] {
+                let adjusted = theme.muted_on(background);
+                if background == Color::Reset {
+                    assert_eq!(
+                        adjusted, theme.fg_muted,
+                        "{} muted_on({label}) should keep fg_muted on Reset",
+                        info.id
+                    );
+                    continue;
+                }
+                let ratio = contrast_ratio(adjusted, background).unwrap_or_else(|| {
+                    panic!(
+                        "{} muted_on({label}) returned non-RGB {adjusted:?}",
+                        info.id
+                    )
+                });
+                assert!(
+                    ratio >= MIN_TEXT_CONTRAST,
+                    "{} muted_on({label}) contrast {ratio:.2} < {}",
+                    info.id,
+                    MIN_TEXT_CONTRAST
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn muted_on_blends_toward_readability_in_background_direction() {
+        let tokyo = Theme::tokyo_night();
+        assert!(!tokyo.is_light());
+        let dark_bg = tokyo.bg_selection;
+        let tokyo_muted_luminance = relative_luminance(tokyo.fg_muted).unwrap();
+        let on_dark = tokyo.muted_on(dark_bg);
+        assert_ne!(on_dark, tokyo.fg_muted);
+        assert!(relative_luminance(on_dark).unwrap() > tokyo_muted_luminance);
+        assert!(contrast_ratio(on_dark, dark_bg).unwrap() >= MIN_TEXT_CONTRAST);
+
+        let latte = Theme::catppuccin_latte();
+        assert!(latte.is_light());
+        let light_bg = latte.bg_selection;
+        let latte_muted_luminance = relative_luminance(latte.fg_muted).unwrap();
+        let on_light = latte.muted_on(light_bg);
+        assert_ne!(on_light, latte.fg_muted);
+        assert!(relative_luminance(on_light).unwrap() < latte_muted_luminance);
+        assert!(contrast_ratio(on_light, light_bg).unwrap() >= MIN_TEXT_CONTRAST);
+
+        // Direction follows the supplied background, not the theme's is_light flag.
+        let dark_theme_on_light_bg = tokyo.muted_on(light_bg);
+        assert!(relative_luminance(dark_theme_on_light_bg).unwrap() < tokyo_muted_luminance);
+        assert!(contrast_ratio(dark_theme_on_light_bg, light_bg).unwrap() >= MIN_TEXT_CONTRAST);
+
+        let light_theme_on_dark_bg = latte.muted_on(dark_bg);
+        assert!(relative_luminance(light_theme_on_dark_bg).unwrap() > latte_muted_luminance);
+        assert!(contrast_ratio(light_theme_on_dark_bg, dark_bg).unwrap() >= MIN_TEXT_CONTRAST);
+    }
+
+    #[test]
+    fn muted_on_reset_is_safe_and_contrast_math_matches_wcag() {
+        let transparent = Theme::transparent();
+        assert_eq!(transparent.muted_on(Color::Reset), transparent.fg_muted);
+        assert_eq!(
+            Theme::tokyo_night().muted_on(Color::Reset),
+            Theme::tokyo_night().fg_muted
+        );
+
+        let white = rgb(0xff, 0xff, 0xff);
+        let black = rgb(0, 0, 0);
+        assert!((relative_luminance(white).unwrap() - 1.0).abs() < 0.001);
+        assert!(relative_luminance(black).unwrap().abs() < 0.001);
+        assert!((contrast_ratio(white, black).unwrap() - 21.0).abs() < 0.01);
+        assert!(relative_luminance(Color::Reset).is_none());
+        assert!(contrast_ratio(Color::Reset, white).is_none());
     }
 
     #[test]

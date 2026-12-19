@@ -1180,6 +1180,9 @@ dependencies = [
  "git2",
  "kurode-config",
  "kurode-core",
+ "kurode-ext-cmake",
+ "kurode-ext-cpp",
+ "kurode-extension",
  "kurode-lsp",
  "kurode-plugin",
  "kurode-review",
@@ -1215,6 +1218,30 @@ dependencies = [
  "thiserror 2.0.21",
  "unicode-segmentation",
  "unicode-width",
+]
+
+[[package]]
+name = "kurode-ext-cmake"
+version = "0.1.0"
+dependencies = [
+ "kurode-extension",
+]
+
+[[package]]
+name = "kurode-ext-cpp"
+version = "0.1.0"
+dependencies = [
+ "kurode-extension",
+]
+
+[[package]]
+name = "kurode-extension"
+version = "0.1.0"
+dependencies = [
+ "kurode-config",
+ "serde",
+ "thiserror 2.0.21",
+ "toml",
 ]
 
 [[package]]

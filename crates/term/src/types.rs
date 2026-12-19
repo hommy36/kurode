@@ -213,6 +213,54 @@ pub struct ExitInfo {
     pub code: Option<u32>,
 }
 
+/// ConEmu / Windows Terminal progress state (OSC 9;4).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum ProgressState {
+    #[default]
+    Normal,
+    Error,
+    Indeterminate,
+    Warning,
+}
+
+/// Progress indicator reported by the child via `OSC 9;4`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct TerminalProgress {
+    pub state: ProgressState,
+    pub percent: Option<u8>,
+}
+
+/// Current working directory and shell-integration markers (OSC 7 / OSC 133).
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct ShellIntegration {
+    pub cwd: Option<String>,
+    pub prompt_ready: bool,
+    pub input_started: bool,
+    pub command_running: bool,
+    pub last_exit_code: Option<i32>,
+}
+
+/// Contiguous run of cells carrying one OSC 8 hyperlink.
+/// `end_col` is exclusive.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SnapHyperlink {
+    pub uri: String,
+    pub id: Option<String>,
+    pub row: u16,
+    pub start_col: u16,
+    pub end_col: u16,
+}
+
+/// One scrollback search match. `line` counts from the topmost retained row
+/// (0 = oldest scrollback line), and `end_col` is exclusive.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TerminalSearchMatch {
+    pub line: usize,
+    pub start_col: usize,
+    pub end_col: usize,
+    pub preview: String,
+}
+
 /// Complete renderable terminal viewport.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TerminalSnapshot {
@@ -225,6 +273,9 @@ pub struct TerminalSnapshot {
     pub history_size: usize,
     pub title: Option<String>,
     pub exit: Option<ExitInfo>,
+    pub progress: Option<TerminalProgress>,
+    pub shell: ShellIntegration,
+    pub hyperlinks: Vec<SnapHyperlink>,
 }
 
 impl TerminalSnapshot {
@@ -239,7 +290,17 @@ impl TerminalSnapshot {
             history_size: 0,
             title: None,
             exit: None,
+            progress: None,
+            shell: ShellIntegration::default(),
+            hyperlinks: Vec::new(),
         }
+    }
+
+    /// OSC 8 hyperlink covering the cell at `(row, col)`, if any.
+    pub fn hyperlink_at(&self, row: u16, col: u16) -> Option<&SnapHyperlink> {
+        self.hyperlinks
+            .iter()
+            .find(|link| link.row == row && col >= link.start_col && col < link.end_col)
     }
 
     pub fn cell(&self, row: usize, col: usize) -> Option<&SnapCell> {

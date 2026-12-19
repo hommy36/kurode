@@ -19,6 +19,14 @@ pub enum BottomPanelTab {
     Terminal,
 }
 
+/// Active view shown in the left sidebar (Explorer or Source Control).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum SidebarView {
+    #[default]
+    Explorer,
+    SourceControl,
+}
+
 impl BottomPanelTab {
     pub const ALL: [BottomPanelTab; 3] = [
         BottomPanelTab::Problems,
@@ -62,6 +70,7 @@ pub struct LayoutState {
     pub editor_split_percent: u16,
     pub bottom_panel_open: bool,
     pub bottom_panel_tab: BottomPanelTab,
+    pub sidebar_view: SidebarView,
 }
 
 impl LayoutState {
@@ -76,7 +85,12 @@ impl LayoutState {
             editor_split_percent: 50,
             bottom_panel_open: false,
             bottom_panel_tab: BottomPanelTab::Problems,
+            sidebar_view: SidebarView::Explorer,
         }
+    }
+
+    pub fn set_sidebar_view(&mut self, view: SidebarView) {
+        self.sidebar_view = view;
     }
 
     pub fn toggle_bottom_panel(&mut self) -> bool {

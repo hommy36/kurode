@@ -4,7 +4,7 @@
 //! applied with `Tree::edit` and reparsed against the previous tree; rendering
 //! only queries the visible line range, never the whole file.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::fmt;
 use std::ops::Range;
 use std::path::{Path, PathBuf};
@@ -74,9 +74,18 @@ impl SyntaxLanguage {
     }
 
     pub fn from_document(document: &Document) -> Self {
-        match document.path() {
-            Some(path) => Self::from_path(path),
-            None => Self::from_core(document.language()),
+        let base = Self::from_core(document.language());
+        let extension = document
+            .path()
+            .and_then(|path| path.extension())
+            .and_then(|extension| extension.to_str())
+            .unwrap_or_default();
+        if extension.eq_ignore_ascii_case("tsx") {
+            Self::Tsx
+        } else if extension.eq_ignore_ascii_case("jsx") {
+            Self::Jsx
+        } else {
+            base
         }
     }
 
@@ -381,6 +390,164 @@ pub enum SyncOutcome {
     PendingBackground,
 }
 
+/// A collapsible line range (`start_line`..=`end_line`, zero-based).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct FoldRange {
+    pub start_line: usize,
+    pub end_line: usize,
+}
+
+impl FoldRange {
+    /// Whether the range hides at least one line.
+    pub fn is_valid(&self) -> bool {
+        self.end_line > self.start_line
+    }
+
+    /// Number of hidden lines when folded.
+    pub fn line_count(&self) -> usize {
+        self.end_line.saturating_sub(self.start_line)
+    }
+}
+
+/// Compute fold ranges for `text` using a fresh parse (convenience for
+/// tests and callers without a live `SyntaxState`).
+pub fn compute_fold_ranges(language: SyntaxLanguage, text: &str) -> Vec<FoldRange> {
+    if !language.is_highlighted() || text.len() > MAX_SYNTAX_FILE_BYTES {
+        return Vec::new();
+    }
+    let Some(ts_language) = language.ts_language() else {
+        return Vec::new();
+    };
+    let mut parser = Parser::new();
+    if parser.set_language(&ts_language).is_err() {
+        return Vec::new();
+    }
+    let Some(tree) = parser.parse(text, None) else {
+        return Vec::new();
+    };
+    fold_ranges_from_tree(language, &tree, text)
+}
+
+/// Upper bound on named syntax nodes visited while computing fold ranges for
+/// one document state. Files are already bounded by [`MAX_SYNTAX_FILE_BYTES`];
+/// this guards pathological trees and keeps incremental fold recomputation
+/// time predictable. It is far above normal files (and the 8000-function
+/// stress test), so regular documents always fold completely.
+const MAX_FOLD_NODES: usize = 1_000_000;
+
+fn record_fold(best: &mut BTreeMap<usize, usize>, start: usize, end: usize) {
+    if end <= start {
+        return;
+    }
+    best.entry(start)
+        .and_modify(|existing| {
+            if end > *existing {
+                *existing = end;
+            }
+        })
+        .or_insert(end);
+}
+
+/// Trim trailing blank lines from a TOML node without allocating a line table
+/// for the whole document. `cursor_end` is the byte offset just past the line
+/// content of `end_row` (excluding its trailing newline).
+fn trim_toml_blank_tail(
+    text: &str,
+    start_row: usize,
+    mut end_row: usize,
+    mut cursor_end: usize,
+) -> usize {
+    while end_row > start_row {
+        let cursor_end_clamped = cursor_end.min(text.len());
+        let line_start = text.as_bytes()[..cursor_end_clamped]
+            .iter()
+            .rposition(|&byte| byte == b'\n')
+            .map(|index| index + 1)
+            .unwrap_or(0);
+        let line = &text[line_start..cursor_end_clamped];
+        if !line.trim_end_matches('\r').trim().is_empty() {
+            break;
+        }
+        end_row -= 1;
+        cursor_end = line_start.saturating_sub(1);
+    }
+    end_row
+}
+
+fn fold_ranges_from_tree(language: SyntaxLanguage, tree: &Tree, text: &str) -> Vec<FoldRange> {
+    let root = tree.root_node();
+    let max_line = root.end_position().row;
+    let root_id = root.id();
+    let mut best: BTreeMap<usize, usize> = BTreeMap::new();
+    let mut rust_comment_rows: Vec<usize> = Vec::new();
+    let mut stack = vec![root];
+    let mut visited = 0usize;
+    while let Some(node) = stack.pop() {
+        visited += 1;
+        if visited > MAX_FOLD_NODES {
+            break;
+        }
+        let kind = node.kind();
+        if language == SyntaxLanguage::Rust && kind == "line_comment" {
+            rust_comment_rows.push(node.start_position().row);
+        }
+        let skip_container = matches!(
+            kind,
+            "block" | "statement_block" | "compound_statement" | "string_content"
+        );
+        if node.id() != root_id && node.is_named() && !skip_container {
+            let start = node.start_position().row;
+            let end_position = node.end_position();
+            let adjusted_end = end_position.column == 0 && end_position.row > start;
+            let mut end = if adjusted_end {
+                end_position.row - 1
+            } else {
+                end_position.row
+            };
+            if language == SyntaxLanguage::Toml && end > start {
+                let end_byte = node.end_byte().min(text.len());
+                let cursor_end = if adjusted_end {
+                    end_byte.saturating_sub(1)
+                } else {
+                    end_byte + text[end_byte..].find('\n').unwrap_or(text.len() - end_byte)
+                };
+                end = trim_toml_blank_tail(text, start, end, cursor_end);
+            }
+            let end = end.min(max_line);
+            record_fold(&mut best, start, end);
+        }
+        let count = node.named_child_count();
+        for index in (0..count).rev() {
+            if let Some(child) = node.named_child(index as u32) {
+                stack.push(child);
+            }
+        }
+    }
+    if language == SyntaxLanguage::Rust && !rust_comment_rows.is_empty() {
+        rust_comment_rows.sort_unstable();
+        rust_comment_rows.dedup();
+        let mut block_start = rust_comment_rows[0];
+        let mut block_end = block_start;
+        for &row in &rust_comment_rows[1..] {
+            if row == block_end + 1 {
+                block_end = row;
+            } else {
+                record_fold(&mut best, block_start, block_end);
+                block_start = row;
+                block_end = row;
+            }
+        }
+        record_fold(&mut best, block_start, block_end);
+    }
+    best.into_iter()
+        .filter(|(start, end)| end > start)
+        .map(|(start_line, end_line)| FoldRange {
+            start_line,
+            end_line,
+        })
+        .collect()
+}
+
 /// Background initial parse payload sent back to the UI loop. `state_id` is
 /// the buffer revision the parse was requested for.
 #[derive(Debug)]
@@ -392,6 +559,16 @@ pub struct SyntaxParseResult {
     tree: Option<Tree>,
 }
 
+impl SyntaxParseResult {
+    /// Fold ranges derived from this parse result (empty when parsing failed).
+    pub fn fold_ranges(&self) -> Vec<FoldRange> {
+        self.tree
+            .as_ref()
+            .map(|tree| fold_ranges_from_tree(self.language, tree, &self.text))
+            .unwrap_or_default()
+    }
+}
+
 /// Incremental Tree-sitter state for one open document.
 pub struct SyntaxState {
     language: SyntaxLanguage,
@@ -400,6 +577,10 @@ pub struct SyntaxState {
     tree: Option<Tree>,
     text: String,
     line_index: LineIndex,
+    fold_ranges: Vec<FoldRange>,
+    /// Set when `invalidate` clears folds while retaining the tree/text, so a
+    /// same-text sync can recompute them instead of returning a stale empty set.
+    folds_stale: bool,
     /// Revision of the installed tree (the buffer's monotonic `revision()`)
     /// so clean reloads cannot masquerade as an already-parsed document.
     last_state_id: Option<u64>,
@@ -445,6 +626,8 @@ impl SyntaxState {
             tree: None,
             text: String::new(),
             line_index: LineIndex::default(),
+            fold_ranges: Vec::new(),
+            folds_stale: false,
             last_state_id: None,
             failed_revision: None,
             loading: false,
@@ -483,6 +666,11 @@ impl SyntaxState {
         self.incremental_updates
     }
 
+    /// Collapsible line ranges for the currently installed syntax tree.
+    pub fn fold_ranges(&self) -> &[FoldRange] {
+        &self.fold_ranges
+    }
+
     /// Mark the cached document identity as stale (used after whole-buffer
     /// clean replacements that reset the buffer identity). Any in-flight
     /// background parse is also invalidated so its result is rejected.
@@ -493,6 +681,8 @@ impl SyntaxState {
         self.loading_state_id = None;
         self.loading_text_hash = None;
         self.observed_revision = None;
+        self.fold_ranges.clear();
+        self.folds_stale = true;
     }
 
     fn parse_full_text_owned(&mut self, text: String) -> bool {
@@ -501,9 +691,10 @@ impl SyntaxState {
         self.loading_text_hash = None;
         if text.len() > MAX_SYNTAX_FILE_BYTES {
             self.tree = None;
-            self.last_state_id = None;
             self.text.clear();
             self.line_index = LineIndex::default();
+            self.fold_ranges.clear();
+            self.last_state_id = None;
             return false;
         }
         let tree = self
@@ -512,6 +703,8 @@ impl SyntaxState {
             .and_then(|parser| parser.parse(&text, None));
         match tree {
             Some(tree) => {
+                self.fold_ranges = fold_ranges_from_tree(self.language, &tree, &text);
+                self.folds_stale = false;
                 self.line_index = LineIndex::new(&text);
                 self.text = text;
                 self.tree = Some(tree);
@@ -524,6 +717,8 @@ impl SyntaxState {
                 // A failed parse must not leave the state stuck in a loading
                 // state; the next sync is free to retry.
                 self.tree = None;
+                self.fold_ranges.clear();
+                self.folds_stale = false;
                 self.last_state_id = None;
                 false
             }
@@ -552,6 +747,7 @@ impl SyntaxState {
         }
         if text.len() > MAX_SYNTAX_FILE_BYTES {
             self.tree = None;
+            self.fold_ranges.clear();
             self.last_state_id = None;
             self.text.clear();
             self.line_index = LineIndex::default();
@@ -561,6 +757,12 @@ impl SyntaxState {
             return self.parse_full_text(text);
         }
         if self.text == text {
+            if self.folds_stale {
+                if let Some(tree) = self.tree.as_ref() {
+                    self.fold_ranges = fold_ranges_from_tree(self.language, tree, &self.text);
+                }
+                self.folds_stale = false;
+            }
             return false;
         }
         let old_tree = self.tree.take().expect("tree checked above");
@@ -572,9 +774,12 @@ impl SyntaxState {
             // Never keep a tree whose edits were applied without a successful
             // reparse; drop it so the next sync performs a full parse.
             self.tree = None;
+            self.fold_ranges.clear();
             self.last_state_id = None;
             return false;
         };
+        self.fold_ranges = fold_ranges_from_tree(self.language, &new_tree, text);
+        self.folds_stale = false;
         self.tree = Some(new_tree);
         self.text.clear();
         self.text.push_str(text);
@@ -635,6 +840,12 @@ impl SyntaxState {
             return SyncOutcome::Ready;
         }
         if self.text == new_text {
+            if (self.folds_stale || self.fold_ranges.is_empty())
+                && let Some(tree) = self.tree.as_ref()
+            {
+                self.fold_ranges = fold_ranges_from_tree(self.language, tree, &self.text);
+            }
+            self.folds_stale = false;
             self.last_state_id = Some(revision);
             return SyncOutcome::Ready;
         }
@@ -647,9 +858,12 @@ impl SyntaxState {
             // The incremental parse failed; drop the edited tree so the next
             // sync re-parses from scratch instead of rendering stale spans.
             self.tree = None;
+            self.fold_ranges.clear();
             self.last_state_id = None;
             return SyncOutcome::Ready;
         };
+        self.fold_ranges = fold_ranges_from_tree(self.language, &new_tree, &new_text);
+        self.folds_stale = false;
         self.tree = Some(new_tree);
         self.text = new_text;
         self.line_index = new_index;
@@ -660,6 +874,8 @@ impl SyntaxState {
 
     fn disable_for_revision(&mut self, revision: u64) {
         self.tree = None;
+        self.fold_ranges.clear();
+        self.folds_stale = false;
         self.text.clear();
         self.line_index = LineIndex::default();
         self.last_state_id = None;
@@ -707,12 +923,14 @@ impl SyntaxState {
             self.loading_state_id = None;
             self.loading_text_hash = None;
             self.failed_revision = Some(result.state_id);
+            self.fold_ranges.clear();
             return false;
         };
         if expected_hash != Some(text_hash(&result.text)) || stale_observation {
             self.loading = false;
             self.loading_state_id = None;
             self.loading_text_hash = None;
+            self.fold_ranges.clear();
             return false;
         }
         if result.text.len() > MAX_SYNTAX_FILE_BYTES {
@@ -720,8 +938,11 @@ impl SyntaxState {
             self.loading_state_id = None;
             self.loading_text_hash = None;
             self.failed_revision = Some(result.state_id);
+            self.fold_ranges.clear();
             return false;
         }
+        self.fold_ranges = fold_ranges_from_tree(self.language, tree, &result.text);
+        self.folds_stale = false;
         self.tree = Some(tree.clone());
         self.line_index = LineIndex::new(&result.text);
         self.text = result.text.clone();
@@ -1899,6 +2120,115 @@ mod tests {
         let mut parser = Parser::new();
         parser.set_language(&ts_language).ok()?;
         parser.parse(text, None)
+    }
+
+    #[test]
+    fn invalidate_retains_tree_and_recomputes_folds_on_same_text_sync() {
+        let source = "fn main() {
+    let value = 1;
+}
+";
+        let mut state = SyntaxState::from_text(SyntaxLanguage::Rust, source);
+        assert_eq!(
+            state.fold_ranges(),
+            &[FoldRange {
+                start_line: 0,
+                end_line: 2
+            }]
+        );
+        state.invalidate();
+        assert!(state.is_ready());
+        assert!(state.fold_ranges().is_empty());
+        assert!(!state.sync_text(source));
+        assert_eq!(
+            state.fold_ranges(),
+            &[FoldRange {
+                start_line: 0,
+                end_line: 2
+            }]
+        );
+        assert_eq!(state.full_parses(), 1);
+        assert_eq!(state.incremental_updates(), 0);
+    }
+
+    #[test]
+    fn syntax_language_maps_c_family_extensions() {
+        assert_eq!(
+            SyntaxLanguage::from_path(Path::new("a.h")),
+            SyntaxLanguage::Cpp
+        );
+        assert_eq!(
+            SyntaxLanguage::from_path(Path::new("a.c")),
+            SyntaxLanguage::C
+        );
+        assert_eq!(
+            SyntaxLanguage::from_path(Path::new("a.inl")),
+            SyntaxLanguage::Cpp
+        );
+        assert_eq!(
+            SyntaxLanguage::from_path(Path::new("a.hpp")),
+            SyntaxLanguage::Cpp
+        );
+    }
+
+    #[test]
+    fn syntax_language_from_document_resolves_header_context() {
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path();
+
+        let lone_header = dir.join("lone.h");
+        std::fs::write(&lone_header, "int f();\n").unwrap();
+        let lone = Document::open(&lone_header).unwrap();
+        assert_eq!(SyntaxLanguage::from_document(&lone), SyntaxLanguage::Cpp);
+
+        let c_header = dir.join("c_header.h");
+        std::fs::write(&c_header, "int f(void);\n").unwrap();
+        std::fs::write(dir.join("c_header.c"), "int f(void) { return 0; }\n").unwrap();
+        let c_document = Document::open(&c_header).unwrap();
+        assert_eq!(
+            SyntaxLanguage::from_document(&c_document),
+            SyntaxLanguage::C
+        );
+        assert_eq!(
+            SyntaxLanguage::from_core(c_document.language()),
+            SyntaxLanguage::C
+        );
+    }
+
+    #[test]
+    fn syntax_language_from_document_tracks_header_override_refresh() {
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path();
+        let header = dir.join("tracked.h");
+        let c_source = dir.join("tracked.c");
+        std::fs::write(&header, "int f(void);\n").unwrap();
+
+        let mut document = Document::open(&header).unwrap();
+        assert_eq!(
+            SyntaxLanguage::from_document(&document),
+            SyntaxLanguage::Cpp
+        );
+
+        std::fs::write(&c_source, "int f(void) { return 0; }\n").unwrap();
+        document.reload_from_disk().unwrap();
+        assert_eq!(SyntaxLanguage::from_document(&document), SyntaxLanguage::C);
+
+        std::fs::remove_file(&c_source).unwrap();
+        document.replace_normalized_clean("int f(void);\n", kurode_core::LineEnding::Lf);
+        assert_eq!(
+            SyntaxLanguage::from_document(&document),
+            SyntaxLanguage::Cpp
+        );
+
+        document.set_path(Some(dir.join("tracked_again.h")));
+        assert_eq!(
+            SyntaxLanguage::from_document(&document),
+            SyntaxLanguage::Cpp
+        );
+        std::fs::write(dir.join("tracked_again.c"), "").unwrap();
+        std::fs::write(dir.join("tracked_again.h"), "").unwrap();
+        document.set_path(Some(dir.join("tracked_again.h")));
+        assert_eq!(SyntaxLanguage::from_document(&document), SyntaxLanguage::C);
     }
 
     #[test]

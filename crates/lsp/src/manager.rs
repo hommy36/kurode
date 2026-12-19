@@ -25,11 +25,13 @@ use crate::transport::{
     resolve_server_command, spawn_mock, spawn_process,
 };
 use crate::types::{
-    CodeActionItem, CompletionResult, LspDiagnostic, LspHover, LspLocation, LspPosition, LspRange,
-    LspServerState, LspStatus, PrepareRenameResult, SignatureHelp, WorkspaceEdit,
-    diagnostic_to_json, lsp_language_id, parse_code_action_result, parse_completion_result,
-    parse_definition_result, parse_hover_result, parse_prepare_rename_result,
-    parse_publish_diagnostics, parse_signature_help_result, parse_workspace_edit_checked,
+    CodeActionItem, CompletionResult, DocumentSymbol, FormattingOptions, LspDiagnostic, LspHover,
+    LspLocation, LspPosition, LspRange, LspServerState, LspStatus, LspTextEdit, NavigationKind,
+    PrepareRenameResult, SignatureHelp, WorkspaceEdit, WorkspaceSymbol, diagnostic_to_json,
+    lsp_language_id, parse_code_action_result, parse_completion_result, parse_definition_result,
+    parse_document_symbol_result, parse_hover_result, parse_prepare_rename_result,
+    parse_publish_diagnostics, parse_references_result, parse_signature_help_result,
+    parse_text_edits_result, parse_workspace_edit_checked, parse_workspace_symbols_result,
 };
 use crate::uri::{normalize_path_key, path_to_file_uri};
 
@@ -65,6 +67,11 @@ pub enum LspEvent {
         request_id: RequestId,
         locations: Vec<LspLocation>,
     },
+    NavigationResult {
+        request_id: RequestId,
+        kind: NavigationKind,
+        locations: Vec<LspLocation>,
+    },
     HoverResult {
         request_id: RequestId,
         hover: Option<LspHover>,
@@ -89,6 +96,26 @@ pub enum LspEvent {
         request_id: RequestId,
         actions: Vec<CodeActionItem>,
     },
+    FormattingResult {
+        request_id: RequestId,
+        edits: Vec<LspTextEdit>,
+    },
+    RangeFormattingResult {
+        request_id: RequestId,
+        edits: Vec<LspTextEdit>,
+    },
+    DocumentSymbolsResult {
+        request_id: RequestId,
+        symbols: Vec<DocumentSymbol>,
+    },
+    WorkspaceSymbolsResult {
+        request_id: RequestId,
+        symbols: Vec<WorkspaceSymbol>,
+    },
+    ReferencesResult {
+        request_id: RequestId,
+        locations: Vec<LspLocation>,
+    },
     RequestError {
         request_id: RequestId,
         message: String,
@@ -100,12 +127,18 @@ impl LspEvent {
     pub fn request_id(&self) -> Option<RequestId> {
         match self {
             Self::DefinitionResult { request_id, .. }
+            | Self::NavigationResult { request_id, .. }
             | Self::HoverResult { request_id, .. }
             | Self::CompletionResult { request_id, .. }
             | Self::SignatureHelpResult { request_id, .. }
             | Self::PrepareRenameResult { request_id, .. }
             | Self::RenameResult { request_id, .. }
             | Self::CodeActionResult { request_id, .. }
+            | Self::FormattingResult { request_id, .. }
+            | Self::RangeFormattingResult { request_id, .. }
+            | Self::DocumentSymbolsResult { request_id, .. }
+            | Self::WorkspaceSymbolsResult { request_id, .. }
+            | Self::ReferencesResult { request_id, .. }
             | Self::RequestError { request_id, .. } => Some(*request_id),
             _ => None,
         }
@@ -130,6 +163,7 @@ struct ServerEntry {
 struct OpenDocument {
     uri: String,
     language: String,
+    language_id: String,
     server_key: ServerKey,
     version: i32,
     last_hash: u64,
@@ -156,6 +190,21 @@ enum ServerCommand {
         uri: String,
     },
     Definition {
+        id: RequestId,
+        uri: String,
+        position: LspPosition,
+    },
+    Declaration {
+        id: RequestId,
+        uri: String,
+        position: LspPosition,
+    },
+    Implementation {
+        id: RequestId,
+        uri: String,
+        position: LspPosition,
+    },
+    TypeDefinition {
         id: RequestId,
         uri: String,
         position: LspPosition,
@@ -192,6 +241,31 @@ enum ServerCommand {
         uri: String,
         range: LspRange,
         diagnostics: Vec<LspDiagnostic>,
+    },
+    Formatting {
+        id: RequestId,
+        uri: String,
+        options: FormattingOptions,
+    },
+    RangeFormatting {
+        id: RequestId,
+        uri: String,
+        range: LspRange,
+        options: FormattingOptions,
+    },
+    DocumentSymbol {
+        id: RequestId,
+        uri: String,
+    },
+    WorkspaceSymbol {
+        id: RequestId,
+        query: String,
+    },
+    References {
+        id: RequestId,
+        uri: String,
+        position: LspPosition,
+        include_declaration: bool,
     },
     Cancel {
         id: RequestId,
@@ -278,6 +352,17 @@ impl LspManager {
 
     /// Start tracking a newly opened document and lazily start its server.
     pub fn document_opened(&mut self, path: &Path, text: &str) {
+        self.document_opened_with_language_id(path, text, None);
+    }
+
+    /// Start tracking a newly opened document with an optional `languageId`
+    /// override for the `didOpen` notification.
+    pub fn document_opened_with_language_id(
+        &mut self,
+        path: &Path,
+        text: &str,
+        language_id_override: Option<&str>,
+    ) {
         let path = self.absolute_path(path);
         let doc_key = normalize_path_key(&path);
         if self.documents.contains_key(&doc_key) {
@@ -298,7 +383,9 @@ impl LspManager {
             return;
         };
         let uri = path_to_file_uri(&path);
-        let language_id = lsp_language_id(&language_name, &path);
+        let language_id = language_id_override
+            .map(str::to_owned)
+            .unwrap_or_else(|| lsp_language_id(&language_name, &path, &language.language_ids));
         let (hash, len) = hash_text(text);
         let version = 1;
         if let Some(entry) = self.servers.get(&server_key)
@@ -306,7 +393,7 @@ impl LspManager {
         {
             let _ = tx.send(ServerCommand::Open {
                 uri: uri.clone(),
-                language_id,
+                language_id: language_id.clone(),
                 version,
                 text: text.to_owned(),
             });
@@ -316,6 +403,7 @@ impl LspManager {
             OpenDocument {
                 uri,
                 language: language_name,
+                language_id,
                 server_key,
                 version,
                 last_hash: hash,
@@ -424,6 +512,39 @@ impl LspManager {
         Some(id)
     }
 
+    /// Request `textDocument/declaration`. Returns the correlation id when sent.
+    pub fn declaration(&mut self, path: &Path, position: LspPosition) -> Option<RequestId> {
+        let path = self.absolutize(path);
+        let (uri, tx, server_key) = self.request_endpoint(&path)?;
+        let id = self.next_request_id();
+        tx.send(ServerCommand::Declaration { id, uri, position })
+            .ok()?;
+        self.request_servers.insert(id, server_key);
+        Some(id)
+    }
+
+    /// Request `textDocument/implementation`. Returns the correlation id when sent.
+    pub fn implementation(&mut self, path: &Path, position: LspPosition) -> Option<RequestId> {
+        let path = self.absolutize(path);
+        let (uri, tx, server_key) = self.request_endpoint(&path)?;
+        let id = self.next_request_id();
+        tx.send(ServerCommand::Implementation { id, uri, position })
+            .ok()?;
+        self.request_servers.insert(id, server_key);
+        Some(id)
+    }
+
+    /// Request `textDocument/typeDefinition`. Returns the correlation id when sent.
+    pub fn type_definition(&mut self, path: &Path, position: LspPosition) -> Option<RequestId> {
+        let path = self.absolutize(path);
+        let (uri, tx, server_key) = self.request_endpoint(&path)?;
+        let id = self.next_request_id();
+        tx.send(ServerCommand::TypeDefinition { id, uri, position })
+            .ok()?;
+        self.request_servers.insert(id, server_key);
+        Some(id)
+    }
+
     /// Request `textDocument/hover`. Returns the correlation id when sent.
     pub fn hover(&mut self, path: &Path, position: LspPosition) -> Option<RequestId> {
         let path = self.absolutize(path);
@@ -513,6 +634,107 @@ impl LspManager {
             uri,
             range,
             diagnostics: diagnostics.to_vec(),
+        })
+        .ok()?;
+        self.request_servers.insert(id, server_key);
+        Some(id)
+    }
+
+    /// Request full-document formatting.
+    pub fn formatting(&mut self, path: &Path, options: FormattingOptions) -> Option<RequestId> {
+        let path = self.absolutize(path);
+        let (uri, tx, server_key) = self.request_endpoint(&path)?;
+        let id = self.next_request_id();
+        tx.send(ServerCommand::Formatting { id, uri, options })
+            .ok()?;
+        self.request_servers.insert(id, server_key);
+        Some(id)
+    }
+
+    /// Request formatting constrained to `range`.
+    pub fn range_formatting(
+        &mut self,
+        path: &Path,
+        range: LspRange,
+        options: FormattingOptions,
+    ) -> Option<RequestId> {
+        let path = self.absolutize(path);
+        let (uri, tx, server_key) = self.request_endpoint(&path)?;
+        let id = self.next_request_id();
+        tx.send(ServerCommand::RangeFormatting {
+            id,
+            uri,
+            range,
+            options,
+        })
+        .ok()?;
+        self.request_servers.insert(id, server_key);
+        Some(id)
+    }
+
+    /// Request hierarchical document symbols for an open document.
+    pub fn document_symbols(&mut self, path: &Path) -> Option<RequestId> {
+        let path = self.absolutize(path);
+        let (uri, tx, server_key) = self.request_endpoint(&path)?;
+        let id = self.next_request_id();
+        tx.send(ServerCommand::DocumentSymbol { id, uri }).ok()?;
+        self.request_servers.insert(id, server_key);
+        Some(id)
+    }
+
+    /// Request `workspace/symbol` from every managed server that has a live
+    /// command channel, ordered with Ready servers first and then by
+    /// `(language, root)` for deterministic results. Returns the correlation
+    /// id for each dispatched request; servers without a channel or whose
+    /// channel is closed are skipped.
+    pub fn workspace_symbols(&mut self, query: &str) -> Vec<RequestId> {
+        let mut targets: Vec<(bool, ServerKey, CrossSender<ServerCommand>)> = self
+            .servers
+            .iter()
+            .filter_map(|(key, entry)| {
+                let tx = entry.tx.clone()?;
+                Some((entry.state == LspServerState::Ready, key.clone(), tx))
+            })
+            .collect();
+        targets.sort_by(|left, right| {
+            right
+                .0
+                .cmp(&left.0)
+                .then_with(|| left.1.language.cmp(&right.1.language))
+                .then_with(|| left.1.root_key.cmp(&right.1.root_key))
+        });
+        let mut ids = Vec::new();
+        for (_, server_key, tx) in targets {
+            let id = self.next_request_id();
+            if tx
+                .send(ServerCommand::WorkspaceSymbol {
+                    id,
+                    query: query.to_owned(),
+                })
+                .is_ok()
+            {
+                self.request_servers.insert(id, server_key);
+                ids.push(id);
+            }
+        }
+        ids
+    }
+
+    /// Request references at a document position.
+    pub fn references(
+        &mut self,
+        path: &Path,
+        position: LspPosition,
+        include_declaration: bool,
+    ) -> Option<RequestId> {
+        let path = self.absolutize(path);
+        let (uri, tx, server_key) = self.request_endpoint(&path)?;
+        let id = self.next_request_id();
+        tx.send(ServerCommand::References {
+            id,
+            uri,
+            position,
+            include_declaration,
         })
         .ok()?;
         self.request_servers.insert(id, server_key);
@@ -706,6 +928,12 @@ impl LspManager {
                 });
             }
         }
+        let stored_language_ids: HashMap<PathBuf, String> = self
+            .documents
+            .iter()
+            .filter(|(_, doc)| doc.server_key == server_key)
+            .map(|(path_key, doc)| (path_key.clone(), doc.language_id.clone()))
+            .collect();
         self.documents.retain(|_, doc| doc.server_key != server_key);
 
         let mut matching_docs = Vec::new();
@@ -728,7 +956,12 @@ impl LspManager {
             }
         }
         for (doc_abs, text) in matching_docs {
-            self.document_opened(&doc_abs, text);
+            let stored_language_id = stored_language_ids.get(&normalize_path_key(&doc_abs));
+            self.document_opened_with_language_id(
+                &doc_abs,
+                text,
+                stored_language_id.map(String::as_str),
+            );
         }
         self.ensure_server(&language_name, &language, &root);
         self.status_for_path(&path)
@@ -945,12 +1178,20 @@ struct PendingRequest {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum PendingMethod {
     Definition,
+    Declaration,
+    Implementation,
+    TypeDefinition,
     Hover,
     Completion,
     SignatureHelp,
     PrepareRename,
     Rename,
     CodeAction,
+    Formatting,
+    RangeFormatting,
+    DocumentSymbol,
+    WorkspaceSymbol,
+    References,
 }
 
 fn emit_event(config: &SupervisorConfig, event: LspEvent) {
@@ -977,6 +1218,86 @@ fn send_state(
             instance: config.instance,
         },
     );
+}
+
+fn emit_navigation_result(
+    config: &SupervisorConfig,
+    request_id: RequestId,
+    kind: NavigationKind,
+    result: &Value,
+) {
+    let locations = parse_definition_result(result);
+    emit_event(
+        config,
+        LspEvent::NavigationResult {
+            request_id,
+            kind,
+            locations,
+        },
+    );
+}
+
+/// Client capabilities shared by the live `initialize` request and the
+/// public `initialize_params` helper.
+fn client_capabilities() -> Value {
+    json!({
+        "textDocument": {
+            "synchronization": {
+                "dynamicRegistration": false,
+                "willSave": false,
+                "willSaveWaitUntil": false,
+                "didSave": true
+            },
+            "publishDiagnostics": {"relatedInformation": false, "versionSupport": false},
+            "definition": {"linkSupport": true},
+            "declaration": {"linkSupport": true},
+            "implementation": {"linkSupport": true},
+            "typeDefinition": {"linkSupport": true},
+            "documentSymbol": {"hierarchicalDocumentSymbolSupport": true},
+            "formatting": {},
+            "rangeFormatting": {},
+            "references": {},
+            "hover": {"contentFormat": ["markdown", "plaintext"]},
+            "completion": {
+                "contextSupport": true,
+                "completionItem": {
+                    "snippetSupport": true,
+                    "documentationFormat": ["markdown", "plaintext"],
+                    "insertReplaceSupport": true
+                }
+            },
+            "signatureHelp": {
+                "signatureInformation": {
+                    "documentationFormat": ["markdown", "plaintext"],
+                    "parameterInformation": {"labelOffsetSupport": true}
+                }
+            },
+            "rename": {"prepareSupport": true, "prepareSupportDefaultBehavior": 1},
+            "codeAction": {
+                "codeActionLiteralSupport": {
+                    "codeActionKind": {
+                        "valueSet": [
+                            "quickfix",
+                            "refactor",
+                            "refactor.extract",
+                            "refactor.inline",
+                            "refactor.rewrite",
+                            "source",
+                            "source.organizeImports"
+                        ]
+                    }
+                },
+                "isPreferredSupport": true
+            }
+        },
+        "workspace": {
+            "applyEdit": false,
+            "configuration": false,
+            "workspaceFolders": false,
+            "workspaceEdit": {"documentChanges": true},
+            "symbol": {}
+        }
+    })
 }
 
 fn error_message(value: &Value) -> String {
@@ -1060,56 +1381,7 @@ fn run_supervisor(config: SupervisorConfig) {
             "rootUri": root_uri,
             "rootPath": config.root.to_string_lossy(),
             "workspaceFolders": [{"uri": root_uri, "name": root_name}],
-            "capabilities": {
-                "textDocument": {
-                    "synchronization": {
-                        "dynamicRegistration": false,
-                        "willSave": false,
-                        "willSaveWaitUntil": false,
-                        "didSave": true
-                    },
-                    "publishDiagnostics": {"relatedInformation": false, "versionSupport": false},
-                    "definition": {"linkSupport": true},
-                    "hover": {"contentFormat": ["markdown", "plaintext"]},
-                    "completion": {
-                        "contextSupport": true,
-                        "completionItem": {
-                            "snippetSupport": true,
-                            "documentationFormat": ["markdown", "plaintext"],
-                            "insertReplaceSupport": true
-                        }
-                    },
-                    "signatureHelp": {
-                        "signatureInformation": {
-                            "documentationFormat": ["markdown", "plaintext"],
-                            "parameterInformation": {"labelOffsetSupport": true}
-                        }
-                    },
-                    "rename": {"prepareSupport": true, "prepareSupportDefaultBehavior": 1},
-                    "codeAction": {
-                        "codeActionLiteralSupport": {
-                            "codeActionKind": {
-                                "valueSet": [
-                                    "quickfix",
-                                    "refactor",
-                                    "refactor.extract",
-                                    "refactor.inline",
-                                    "refactor.rewrite",
-                                    "source",
-                                    "source.organizeImports"
-                                ]
-                            }
-                        },
-                        "isPreferredSupport": true
-                    }
-                },
-                "workspace": {
-                    "applyEdit": false,
-                    "configuration": false,
-                    "workspaceFolders": false,
-                    "workspaceEdit": {"documentChanges": true}
-                }
-            }
+            "capabilities": client_capabilities(),
         }),
     );
     if let Some(w) = writer.as_mut()
@@ -1379,12 +1651,20 @@ impl ServerCommand {
     fn request_id(&self) -> Option<RequestId> {
         match self {
             Self::Definition { id, .. }
+            | Self::Declaration { id, .. }
+            | Self::Implementation { id, .. }
+            | Self::TypeDefinition { id, .. }
             | Self::Hover { id, .. }
             | Self::Completion { id, .. }
             | Self::SignatureHelp { id, .. }
             | Self::PrepareRename { id, .. }
             | Self::Rename { id, .. }
-            | Self::CodeAction { id, .. } => Some(*id),
+            | Self::CodeAction { id, .. }
+            | Self::Formatting { id, .. }
+            | Self::RangeFormatting { id, .. }
+            | Self::DocumentSymbol { id, .. }
+            | Self::WorkspaceSymbol { id, .. }
+            | Self::References { id, .. } => Some(*id),
             _ => None,
         }
     }
@@ -1522,6 +1802,57 @@ fn handle_command(
                 }),
             ))
         }
+        ServerCommand::Declaration { id, uri, position } => {
+            pending.insert(
+                id,
+                PendingRequest {
+                    method: PendingMethod::Declaration,
+                    sent_at: Instant::now(),
+                },
+            );
+            send(&request(
+                id,
+                "textDocument/declaration",
+                json!({
+                    "textDocument": {"uri": uri},
+                    "position": {"line": position.line, "character": position.character}
+                }),
+            ))
+        }
+        ServerCommand::Implementation { id, uri, position } => {
+            pending.insert(
+                id,
+                PendingRequest {
+                    method: PendingMethod::Implementation,
+                    sent_at: Instant::now(),
+                },
+            );
+            send(&request(
+                id,
+                "textDocument/implementation",
+                json!({
+                    "textDocument": {"uri": uri},
+                    "position": {"line": position.line, "character": position.character}
+                }),
+            ))
+        }
+        ServerCommand::TypeDefinition { id, uri, position } => {
+            pending.insert(
+                id,
+                PendingRequest {
+                    method: PendingMethod::TypeDefinition,
+                    sent_at: Instant::now(),
+                },
+            );
+            send(&request(
+                id,
+                "textDocument/typeDefinition",
+                json!({
+                    "textDocument": {"uri": uri},
+                    "position": {"line": position.line, "character": position.character}
+                }),
+            ))
+        }
         ServerCommand::Hover { id, uri, position } => {
             pending.insert(
                 id,
@@ -1653,6 +1984,90 @@ fn handle_command(
                 }),
             ))
         }
+        ServerCommand::Formatting { id, uri, options } => {
+            pending.insert(
+                id,
+                PendingRequest {
+                    method: PendingMethod::Formatting,
+                    sent_at: Instant::now(),
+                },
+            );
+            send(&request(
+                id,
+                "textDocument/formatting",
+                json!({"textDocument": {"uri": uri}, "options": options.to_json()}),
+            ))
+        }
+        ServerCommand::RangeFormatting {
+            id,
+            uri,
+            range,
+            options,
+        } => {
+            pending.insert(
+                id,
+                PendingRequest {
+                    method: PendingMethod::RangeFormatting,
+                    sent_at: Instant::now(),
+                },
+            );
+            send(&request(
+                id,
+                "textDocument/rangeFormatting",
+                json!({
+                    "textDocument": {"uri": uri},
+                    "range": {"start": {"line": range.start.line, "character": range.start.character}, "end": {"line": range.end.line, "character": range.end.character}},
+                    "options": options.to_json()
+                }),
+            ))
+        }
+        ServerCommand::DocumentSymbol { id, uri } => {
+            pending.insert(
+                id,
+                PendingRequest {
+                    method: PendingMethod::DocumentSymbol,
+                    sent_at: Instant::now(),
+                },
+            );
+            send(&request(
+                id,
+                "textDocument/documentSymbol",
+                json!({"textDocument": {"uri": uri}}),
+            ))
+        }
+        ServerCommand::WorkspaceSymbol { id, query } => {
+            pending.insert(
+                id,
+                PendingRequest {
+                    method: PendingMethod::WorkspaceSymbol,
+                    sent_at: Instant::now(),
+                },
+            );
+            send(&request(id, "workspace/symbol", json!({"query": query})))
+        }
+        ServerCommand::References {
+            id,
+            uri,
+            position,
+            include_declaration,
+        } => {
+            pending.insert(
+                id,
+                PendingRequest {
+                    method: PendingMethod::References,
+                    sent_at: Instant::now(),
+                },
+            );
+            send(&request(
+                id,
+                "textDocument/references",
+                json!({
+                    "textDocument": {"uri": uri},
+                    "position": {"line": position.line, "character": position.character},
+                    "context": {"includeDeclaration": include_declaration}
+                }),
+            ))
+        }
         ServerCommand::Cancel { id } => {
             if pending.remove(&id).is_none() {
                 return Ok(());
@@ -1720,6 +2135,15 @@ fn handle_incoming(
                     locations,
                 },
             );
+        }
+        PendingMethod::Declaration => {
+            emit_navigation_result(config, id, NavigationKind::Declaration, &result);
+        }
+        PendingMethod::Implementation => {
+            emit_navigation_result(config, id, NavigationKind::Implementation, &result);
+        }
+        PendingMethod::TypeDefinition => {
+            emit_navigation_result(config, id, NavigationKind::TypeDefinition, &result);
         }
         PendingMethod::Hover => {
             let hover = parse_hover_result(&result);
@@ -1796,6 +2220,56 @@ fn handle_incoming(
                 LspEvent::CodeActionResult {
                     request_id: id,
                     actions,
+                },
+            );
+        }
+        PendingMethod::Formatting => {
+            let edits = parse_text_edits_result(&result);
+            emit_event(
+                config,
+                LspEvent::FormattingResult {
+                    request_id: id,
+                    edits,
+                },
+            );
+        }
+        PendingMethod::RangeFormatting => {
+            let edits = parse_text_edits_result(&result);
+            emit_event(
+                config,
+                LspEvent::RangeFormattingResult {
+                    request_id: id,
+                    edits,
+                },
+            );
+        }
+        PendingMethod::DocumentSymbol => {
+            let symbols = parse_document_symbol_result(&result);
+            emit_event(
+                config,
+                LspEvent::DocumentSymbolsResult {
+                    request_id: id,
+                    symbols,
+                },
+            );
+        }
+        PendingMethod::WorkspaceSymbol => {
+            let symbols = parse_workspace_symbols_result(&result);
+            emit_event(
+                config,
+                LspEvent::WorkspaceSymbolsResult {
+                    request_id: id,
+                    symbols,
+                },
+            );
+        }
+        PendingMethod::References => {
+            let locations = parse_references_result(&result);
+            emit_event(
+                config,
+                LspEvent::ReferencesResult {
+                    request_id: id,
+                    locations,
                 },
             );
         }
@@ -1949,7 +2423,7 @@ pub fn initialize_params(root: &Path) -> Value {
     json!({
         "processId": Value::Null,
         "rootUri": path_to_file_uri(root),
-        "capabilities": {}
+        "capabilities": client_capabilities(),
     })
 }
 
@@ -1980,6 +2454,48 @@ mod tests {
             "#,
         )
         .unwrap()
+    }
+
+    fn cpp_mock_languages() -> LanguagesConfig {
+        LanguagesConfig::parse(
+            r#"
+            [languages.cpp]
+            extensions = ["h", "cpp"]
+            root_markers = ["compile_commands.json"]
+            lsp = { cmd = "mock-cpp", args = [] }
+
+            [languages.cpp.language_ids]
+            h = "cpp"
+            "#,
+        )
+        .unwrap()
+    }
+
+    fn wait_log<F>(log: &Arc<Mutex<Vec<Value>>>, predicate: F) -> Vec<Value>
+    where
+        F: Fn(&[Value]) -> bool,
+    {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            let logged = log.lock().unwrap().clone();
+            if predicate(&logged) {
+                return logged;
+            }
+            assert!(Instant::now() < deadline, "timed out waiting for LSP log");
+            thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    fn did_open_language_id<'a>(logged: &'a [Value], uri: &str) -> Option<&'a str> {
+        logged.iter().find_map(|entry| {
+            if entry.get("method").and_then(Value::as_str) != Some("textDocument/didOpen") {
+                return None;
+            }
+            let document = &entry["params"]["textDocument"];
+            (document["uri"].as_str() == Some(uri))
+                .then(|| document["languageId"].as_str())
+                .flatten()
+        })
     }
 
     fn wait_event<F>(
@@ -2236,6 +2752,41 @@ mod tests {
         assert!(methods.contains(&"exit"));
         assert!(methods.contains(&"textDocument/definition"));
         assert!(methods.contains(&"textDocument/hover"));
+
+        let initialize = logged
+            .iter()
+            .find(|entry| entry.get("method").and_then(Value::as_str) == Some("initialize"))
+            .expect("initialize request logged");
+        let capabilities = &initialize["params"]["capabilities"];
+        assert_eq!(
+            capabilities["textDocument"]["documentSymbol"]["hierarchicalDocumentSymbolSupport"],
+            true
+        );
+        assert_eq!(capabilities["textDocument"]["formatting"], json!({}));
+        assert_eq!(capabilities["textDocument"]["rangeFormatting"], json!({}));
+        assert_eq!(capabilities["textDocument"]["references"], json!({}));
+        assert_eq!(
+            capabilities["textDocument"]["definition"]["linkSupport"],
+            true
+        );
+        assert_eq!(
+            capabilities["textDocument"]["declaration"]["linkSupport"],
+            true
+        );
+        assert_eq!(
+            capabilities["textDocument"]["implementation"]["linkSupport"],
+            true
+        );
+        assert_eq!(
+            capabilities["textDocument"]["typeDefinition"]["linkSupport"],
+            true
+        );
+        assert_eq!(capabilities["workspace"]["symbol"], json!({}));
+        let params = initialize_params(&root);
+        assert_eq!(
+            params["capabilities"], *capabilities,
+            "initialize_params must share client_capabilities with the live request"
+        );
     }
 
     #[test]
@@ -2470,6 +3021,161 @@ mod tests {
             })
             .count();
         assert_eq!(did_opens, 2, "expected didOpen re-sent after restart");
+    }
+
+    #[test]
+    fn document_opened_with_language_id_overrides_and_defaults_to_mapping() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().to_path_buf();
+        let default_file = root.join("plain.h");
+        let override_file = root.join("forced.h");
+        std::fs::write(
+            &default_file,
+            "int f();
+",
+        )
+        .unwrap();
+        std::fs::write(
+            &override_file,
+            "int g();
+",
+        )
+        .unwrap();
+
+        let log: Arc<Mutex<Vec<Value>>> = Arc::new(Mutex::new(Vec::new()));
+        let (events_tx, _events_rx) = unbounded_channel();
+        let mut manager = LspManager::new(root.clone(), cpp_mock_languages(), events_tx);
+        manager.register_mock_server(
+            "mock-cpp",
+            mock_server(
+                log.clone(),
+                json!({"uri": "file:///none", "diagnostics": []}),
+                Value::Null,
+                Value::Null,
+            ),
+        );
+
+        let default_uri = path_to_file_uri(&default_file);
+        manager.document_opened(
+            &default_file,
+            "int f();
+",
+        );
+        let logged = wait_log(&log, |logged| {
+            did_open_language_id(logged, &default_uri).is_some()
+        });
+        assert_eq!(
+            did_open_language_id(&logged, &default_uri),
+            Some("cpp"),
+            "default .h didOpen keeps the configured mapping"
+        );
+
+        let override_uri = path_to_file_uri(&override_file);
+        manager.document_opened_with_language_id(
+            &override_file,
+            "int g();
+",
+            Some("c"),
+        );
+        let logged = wait_log(&log, |logged| {
+            did_open_language_id(logged, &override_uri).is_some()
+        });
+        assert_eq!(
+            did_open_language_id(&logged, &override_uri),
+            Some("c"),
+            "explicit languageId override is sent in didOpen"
+        );
+
+        manager.shutdown_blocking(Duration::from_millis(800));
+    }
+
+    #[test]
+    fn restart_for_path_preserves_language_id_override() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().to_path_buf();
+        let file = root.join("header.h");
+        let untracked = root.join("untracked.h");
+        std::fs::write(
+            &file,
+            "int f();
+",
+        )
+        .unwrap();
+        std::fs::write(
+            &untracked,
+            "int g();
+",
+        )
+        .unwrap();
+
+        let log: Arc<Mutex<Vec<Value>>> = Arc::new(Mutex::new(Vec::new()));
+        let (events_tx, _events_rx) = unbounded_channel();
+        let mut manager = LspManager::new(root.clone(), cpp_mock_languages(), events_tx);
+        manager.register_mock_server(
+            "mock-cpp",
+            mock_server(
+                log.clone(),
+                json!({"uri": "file:///none", "diagnostics": []}),
+                Value::Null,
+                Value::Null,
+            ),
+        );
+
+        let uri = path_to_file_uri(&file);
+        manager.document_opened_with_language_id(
+            &file,
+            "int f();
+",
+            Some("c"),
+        );
+        wait_log(&log, |logged| did_open_language_id(logged, &uri).is_some());
+
+        let docs = vec![
+            (
+                file.clone(),
+                "int f() { return 1; }
+"
+                .to_owned(),
+            ),
+            (
+                untracked.clone(),
+                "int g() { return 2; }
+"
+                .to_owned(),
+            ),
+        ];
+        manager.restart_for_path(&file, &docs).unwrap();
+
+        let untracked_uri = path_to_file_uri(&untracked);
+        let logged = wait_log(&log, |logged| {
+            let opens = logged
+                .iter()
+                .filter(|entry| {
+                    entry.get("method").and_then(Value::as_str) == Some("textDocument/didOpen")
+                })
+                .count();
+            opens >= 3 && did_open_language_id(logged, &untracked_uri).is_some()
+        });
+        let reopened_ids: Vec<&str> = logged
+            .iter()
+            .filter_map(|entry| {
+                if entry.get("method").and_then(Value::as_str) != Some("textDocument/didOpen") {
+                    return None;
+                }
+                let document = &entry["params"]["textDocument"];
+                (document["uri"].as_str() == Some(uri.as_str()))
+                    .then(|| document["languageId"].as_str())
+                    .flatten()
+            })
+            .collect();
+        assert_eq!(reopened_ids, vec!["c", "c"]);
+        assert_eq!(
+            did_open_language_id(&logged, &untracked_uri),
+            Some("cpp"),
+            "documents without a stored languageId fall back to the default mapping"
+        );
+
+        manager.shutdown_blocking(Duration::from_millis(800));
     }
 
     #[test]
@@ -4407,5 +5113,532 @@ name = \"demo\"
             thread::sleep(Duration::from_millis(10));
         }
         release.store(true, Ordering::SeqCst);
+    }
+
+    #[test]
+    fn advanced_requests_send_lsp_params_and_emit_parsed_results() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().to_path_buf();
+        std::fs::write(root.join("Cargo.toml"), "[package]\nname = \"demo\"\n").unwrap();
+        std::fs::create_dir_all(root.join("src")).unwrap();
+        let file = root.join("src/main.rs");
+        let (events_tx, mut events_rx) = unbounded_channel();
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let handler_log = log.clone();
+        let mut manager = LspManager::new(root.clone(), rust_mock_languages(), events_tx);
+        manager.register_mock_server("mock-lsp", Arc::new(move |conn| {
+            while let Some(message) = conn.recv() {
+                if let Ok(mut events) = handler_log.lock() { events.push(message.clone()); }
+                let method = message.get("method").and_then(Value::as_str).unwrap_or_default();
+                let Some(id) = message.get("id").cloned() else { continue };
+                let result = match method {
+                    "initialize" => json!({"capabilities": {}}),
+                    "textDocument/formatting" | "textDocument/rangeFormatting" => json!([
+                        {"range": {"start": {"line": 0, "character": 0}, "end": {"line": 0, "character": 1}}, "newText": "formatted"},
+                        {"range": {"start": {"line": 1, "character": 0}, "end": {"line": 1, "character": 0}}, "newText": "\\n"}
+                    ]),
+                    "textDocument/documentSymbol" => json!([{
+                        "name": "Outer", "kind": 5,
+                        "range": {"start": {"line": 0, "character": 0}, "end": {"line": 2, "character": 0}},
+                        "selectionRange": {"start": {"line": 0, "character": 7}, "end": {"line": 0, "character": 12}},
+                        "children": [{"name": "inner", "kind": 12,
+                            "range": {"start": {"line": 1, "character": 0}, "end": {"line": 1, "character": 1}},
+                            "selectionRange": {"start": {"line": 1, "character": 0}, "end": {"line": 1, "character": 1}}}]
+                    }]),
+                    "workspace/symbol" => json!([
+                        {"name": "old", "kind": 12, "location": {"uri": path_to_file_uri(Path::new("/tmp/old.rs"))}, "range": {"start": {"line": 3, "character": 0}, "end": {"line": 3, "character": 2}}},
+                        null
+                    ]),
+                    "textDocument/references" => json!([{"uri": path_to_file_uri(Path::new("/tmp/ref.rs")), "range": {"start": {"line": 4, "character": 1}, "end": {"line": 4, "character": 3}}}]),
+                    "shutdown" => Value::Null,
+                    _ => continue,
+                };
+                conn.send(response(id, result));
+            }
+        }));
+        manager.document_opened(&file, "fn main() {}\n");
+        wait_event(&mut events_rx, |event| {
+            matches!(
+                event,
+                LspEvent::ServerState {
+                    state: LspServerState::Ready,
+                    ..
+                }
+            )
+        });
+
+        let options = crate::types::FormattingOptions::new(4, true);
+        let formatting_id = manager
+            .formatting(&file, options.clone())
+            .expect("format request");
+        let range = LspRange {
+            start: LspPosition {
+                line: 2,
+                character: 1,
+            },
+            end: LspPosition {
+                line: 4,
+                character: 0,
+            },
+        };
+        let range_id = manager
+            .range_formatting(&file, range, options)
+            .expect("range request");
+        let symbols_id = manager.document_symbols(&file).expect("symbols request");
+        let workspace_ids = manager.workspace_symbols("needle");
+        assert_eq!(workspace_ids.len(), 1);
+        let workspace_id = workspace_ids[0];
+        let references_id = manager
+            .references(
+                &file,
+                LspPosition {
+                    line: 5,
+                    character: 6,
+                },
+                false,
+            )
+            .expect("references request");
+
+        for (id, expected) in [
+            (formatting_id, "FormattingResult"),
+            (range_id, "RangeFormattingResult"),
+            (symbols_id, "DocumentSymbolsResult"),
+            (workspace_id, "WorkspaceSymbolsResult"),
+            (references_id, "ReferencesResult"),
+        ] {
+            let event = wait_event(&mut events_rx, |event| event.request_id() == Some(id));
+            assert_eq!(event.request_id(), Some(id));
+            match (expected, event) {
+                ("FormattingResult", LspEvent::FormattingResult { edits, .. })
+                | ("RangeFormattingResult", LspEvent::RangeFormattingResult { edits, .. }) => {
+                    assert_eq!(edits.len(), 2)
+                }
+                ("DocumentSymbolsResult", LspEvent::DocumentSymbolsResult { symbols, .. }) => {
+                    assert_eq!(symbols[0].children[0].name, "inner")
+                }
+                ("WorkspaceSymbolsResult", LspEvent::WorkspaceSymbolsResult { symbols, .. }) => {
+                    assert_eq!(symbols.len(), 1);
+                    assert_eq!(symbols[0].location.range.start.line, 3);
+                }
+                ("ReferencesResult", LspEvent::ReferencesResult { locations, .. }) => {
+                    assert_eq!(locations.len(), 1);
+                    assert_eq!(locations[0].range.start.line, 4);
+                }
+                (kind, other) => panic!("unexpected {kind} event: {other:?}"),
+            }
+            manager.complete_request(id);
+        }
+        let requests = log.lock().unwrap().clone();
+        let request_for = |method: &str| {
+            requests
+                .iter()
+                .find(|item| item["method"] == method)
+                .unwrap()
+                .clone()
+        };
+        assert_eq!(
+            request_for("textDocument/formatting")["params"]["options"]["tabSize"],
+            4
+        );
+        assert_eq!(
+            request_for("textDocument/formatting")["params"]["options"]["insertSpaces"],
+            true
+        );
+        let range_request = request_for("textDocument/rangeFormatting");
+        assert_eq!(range_request["params"]["range"]["start"]["line"], 2);
+        assert_eq!(range_request["params"]["options"]["tabSize"], 4);
+        assert_eq!(
+            request_for("textDocument/documentSymbol")["params"]["textDocument"]["uri"],
+            path_to_file_uri(&file)
+        );
+        assert_eq!(request_for("workspace/symbol")["params"]["query"], "needle");
+        let references = request_for("textDocument/references");
+        assert_eq!(references["params"]["position"]["character"], 6);
+        assert_eq!(references["params"]["context"]["includeDeclaration"], false);
+        assert!(manager.request_servers.is_empty());
+        manager.shutdown_blocking(Duration::from_millis(500));
+    }
+
+    #[test]
+    fn navigation_requests_return_locations_with_kinds_and_clear_pending_state() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().to_path_buf();
+        std::fs::write(root.join("Cargo.toml"), "[package]\nname = \"demo\"\n").unwrap();
+        std::fs::create_dir_all(root.join("src")).unwrap();
+        let file = root.join("src/main.rs");
+        std::fs::write(&file, "fn main() {}\n").unwrap();
+
+        let target = root.join("src/other.rs");
+        let target_uri = path_to_file_uri(&target);
+        let log: Arc<Mutex<Vec<Value>>> = Arc::new(Mutex::new(Vec::new()));
+        let handler_log = log.clone();
+        let handler_target_uri = target_uri.clone();
+        let (events_tx, mut events_rx) = unbounded_channel();
+        let mut manager = LspManager::new(root.clone(), rust_mock_languages(), events_tx);
+        manager.register_mock_server(
+            "mock-lsp",
+            Arc::new(move |conn: crate::transport::MockServerConn| {
+                while let Some(message) = conn.recv() {
+                    if let Ok(mut entries) = handler_log.lock() {
+                        entries.push(message.clone());
+                    }
+                    let method = message
+                        .get("method")
+                        .and_then(Value::as_str)
+                        .unwrap_or_default();
+                    if method == "exit" {
+                        return;
+                    }
+                    let Some(id) = message.get("id").cloned() else {
+                        continue;
+                    };
+                    let result = match method {
+                        "initialize" => json!({"capabilities": {}}),
+                        "textDocument/declaration" => json!({
+                            "uri": handler_target_uri.clone(),
+                            "range": {
+                                "start": {"line": 1, "character": 2},
+                                "end": {"line": 1, "character": 5}
+                            }
+                        }),
+                        "textDocument/implementation" => json!([{
+                            "uri": handler_target_uri.clone(),
+                            "range": {
+                                "start": {"line": 2, "character": 3},
+                                "end": {"line": 2, "character": 6}
+                            }
+                        }]),
+                        "textDocument/typeDefinition" => json!([{
+                            "targetUri": handler_target_uri.clone(),
+                            "targetRange": {
+                                "start": {"line": 3, "character": 0},
+                                "end": {"line": 3, "character": 4}
+                            },
+                            "targetSelectionRange": {
+                                "start": {"line": 3, "character": 1},
+                                "end": {"line": 3, "character": 3}
+                            }
+                        }]),
+                        "shutdown" => Value::Null,
+                        _ => continue,
+                    };
+                    conn.send(response(id, result));
+                }
+            }),
+        );
+
+        manager.document_opened(&file, "fn main() {}\n");
+        wait_event(&mut events_rx, |event| {
+            matches!(
+                event,
+                LspEvent::ServerState {
+                    state: LspServerState::Ready,
+                    ..
+                }
+            )
+        });
+
+        let position = LspPosition {
+            line: 4,
+            character: 2,
+        };
+        let requests = [
+            (
+                manager
+                    .declaration(&file, position)
+                    .expect("declaration sent"),
+                NavigationKind::Declaration,
+                1u32,
+            ),
+            (
+                manager
+                    .implementation(&file, position)
+                    .expect("implementation sent"),
+                NavigationKind::Implementation,
+                2,
+            ),
+            (
+                manager
+                    .type_definition(&file, position)
+                    .expect("type definition sent"),
+                NavigationKind::TypeDefinition,
+                3,
+            ),
+        ];
+
+        for (id, expected_kind, expected_line) in requests {
+            assert!(manager.request_servers.contains_key(&id));
+            let event = wait_event(&mut events_rx, |event| event.request_id() == Some(id));
+            match event {
+                LspEvent::NavigationResult {
+                    request_id,
+                    kind,
+                    locations,
+                } => {
+                    assert_eq!(request_id, id);
+                    assert_eq!(kind, expected_kind);
+                    assert_eq!(locations.len(), 1);
+                    assert_eq!(
+                        normalize_path_key(&locations[0].path),
+                        normalize_path_key(&target)
+                    );
+                    assert_eq!(locations[0].range.start.line, expected_line);
+                }
+                other => panic!("unexpected navigation event: {other:?}"),
+            }
+            manager.cancel_request(id);
+            assert!(!manager.request_servers.contains_key(&id));
+        }
+        assert!(manager.request_servers.is_empty());
+        thread::sleep(Duration::from_millis(100));
+
+        let logged = log.lock().unwrap().clone();
+        for method in [
+            "textDocument/declaration",
+            "textDocument/implementation",
+            "textDocument/typeDefinition",
+        ] {
+            let request = logged
+                .iter()
+                .find(|entry| entry.get("method").and_then(Value::as_str) == Some(method))
+                .unwrap_or_else(|| panic!("missing {method} request"));
+            assert_eq!(request["params"]["position"]["line"], position.line);
+            assert_eq!(
+                request["params"]["position"]["character"],
+                position.character
+            );
+            assert_eq!(
+                request["params"]["textDocument"]["uri"],
+                path_to_file_uri(&file)
+            );
+        }
+        assert!(
+            !logged.iter().any(|entry| {
+                entry.get("method").and_then(Value::as_str) == Some("$/cancelRequest")
+            }),
+            "answered requests must leave pending state so cancel is not forwarded"
+        );
+        manager.shutdown_blocking(Duration::from_millis(500));
+    }
+
+    fn workspace_symbol_mock(
+        log: Arc<Mutex<Vec<Value>>>,
+        symbol_name: &'static str,
+        symbol_uri: String,
+    ) -> MockHandler {
+        Arc::new(move |conn: crate::transport::MockServerConn| {
+            while let Some(message) = conn.recv() {
+                if let Ok(mut entries) = log.lock() {
+                    entries.push(message.clone());
+                }
+                let method = message
+                    .get("method")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default();
+                if method == "exit" {
+                    return;
+                }
+                let Some(id) = message.get("id").cloned() else {
+                    continue;
+                };
+                let result = match method {
+                    "initialize" => json!({"capabilities": {}}),
+                    "workspace/symbol" => json!([{
+                        "name": symbol_name,
+                        "kind": 12,
+                        "location": {"uri": symbol_uri}
+                    }]),
+                    "shutdown" => Value::Null,
+                    _ => continue,
+                };
+                conn.send(response(id, result));
+            }
+        })
+    }
+
+    #[test]
+    fn workspace_symbols_fans_out_to_all_ready_servers() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().to_path_buf();
+        std::fs::write(root.join("Cargo.toml"), "[package]\nname = \"demo\"\n").unwrap();
+        std::fs::write(root.join("pyproject.toml"), "[project]\nname = \"demo\"\n").unwrap();
+        std::fs::create_dir_all(root.join("src")).unwrap();
+        std::fs::create_dir_all(root.join("app")).unwrap();
+        let rust_file = root.join("src/main.rs");
+        let python_file = root.join("app/main.py");
+
+        let rust_log = Arc::new(Mutex::new(Vec::new()));
+        let python_log = Arc::new(Mutex::new(Vec::new()));
+        let (events_tx, mut events_rx) = unbounded_channel();
+        let mut manager = LspManager::new(root.clone(), rust_mock_languages(), events_tx);
+        manager.register_mock_server(
+            "mock-lsp",
+            workspace_symbol_mock(
+                rust_log.clone(),
+                "rust_symbol",
+                "file:///tmp/rust_symbol.rs".to_owned(),
+            ),
+        );
+        manager.register_mock_server(
+            "mock-py",
+            workspace_symbol_mock(
+                python_log.clone(),
+                "python_symbol",
+                "file:///tmp/python_symbol.py".to_owned(),
+            ),
+        );
+        manager.document_opened(&rust_file, "fn main() {}\n");
+        manager.document_opened(&python_file, "def main():\n    pass\n");
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let (mut rust_ready, mut python_ready) = (false, false);
+        while !(rust_ready && python_ready) {
+            assert!(
+                Instant::now() < deadline,
+                "timed out waiting for ready servers"
+            );
+            match events_rx.try_recv() {
+                Ok(LspEvent::ServerState {
+                    language,
+                    state: LspServerState::Ready,
+                    ..
+                }) => match language.as_str() {
+                    "rust" => rust_ready = true,
+                    "python" => python_ready = true,
+                    _ => {}
+                },
+                Ok(_) => {}
+                Err(_) => thread::sleep(Duration::from_millis(10)),
+            }
+        }
+
+        let ids = manager.workspace_symbols("needle");
+        assert_eq!(ids.len(), 2);
+        assert_ne!(ids[0], ids[1]);
+        for id in &ids {
+            assert!(manager.request_servers.contains_key(id));
+        }
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut results = HashMap::new();
+        while results.len() < 2 {
+            assert!(
+                Instant::now() < deadline,
+                "timed out waiting for symbol results"
+            );
+            match events_rx.try_recv() {
+                Ok(LspEvent::WorkspaceSymbolsResult {
+                    request_id,
+                    symbols,
+                }) => {
+                    results.insert(request_id, symbols);
+                }
+                Ok(_) => {}
+                Err(_) => thread::sleep(Duration::from_millis(10)),
+            }
+        }
+        let names_for = |results: &HashMap<RequestId, Vec<WorkspaceSymbol>>, id: RequestId| {
+            results[&id]
+                .iter()
+                .map(|symbol| symbol.name.clone())
+                .collect::<Vec<_>>()
+        };
+        let mut all_names = Vec::new();
+        for id in &ids {
+            all_names.extend(names_for(&results, *id));
+        }
+        all_names.sort();
+        assert_eq!(all_names, vec!["python_symbol", "rust_symbol"]);
+        for id in ids {
+            manager.complete_request(id);
+        }
+        assert!(manager.request_servers.is_empty());
+
+        let has_workspace_query = |log: &Arc<Mutex<Vec<Value>>>| {
+            log.lock().unwrap().iter().any(|message| {
+                message.get("method").and_then(Value::as_str) == Some("workspace/symbol")
+                    && message["params"]["query"] == "needle"
+            })
+        };
+        assert!(has_workspace_query(&rust_log));
+        assert!(has_workspace_query(&python_log));
+        manager.shutdown_blocking(Duration::from_millis(500));
+    }
+
+    #[test]
+    fn workspace_symbols_skips_offline_and_closed_servers() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().to_path_buf();
+        std::fs::write(root.join("Cargo.toml"), "[package]\nname = \"demo\"\n").unwrap();
+        std::fs::create_dir_all(root.join("src")).unwrap();
+        let rust_file = root.join("src/main.rs");
+        let missing_file = root.join("src/data.missing");
+        let languages = LanguagesConfig::parse(
+            r#"
+            [languages.rust]
+            extensions = ["rs"]
+            root_markers = ["Cargo.toml"]
+            lsp = { cmd = "mock-lsp", args = [] }
+
+            [languages.missing]
+            extensions = ["missing"]
+            root_markers = ["Cargo.toml"]
+            lsp = { cmd = "kurode-missing-lsp-for-test", args = [] }
+            "#,
+        )
+        .unwrap();
+
+        let (events_tx, mut events_rx) = unbounded_channel();
+        let mut manager = LspManager::new(root.clone(), languages, events_tx);
+        manager.register_mock_server(
+            "mock-lsp",
+            workspace_symbol_mock(
+                Arc::new(Mutex::new(Vec::new())),
+                "rust_symbol",
+                "file:///tmp/rust_symbol.rs".to_owned(),
+            ),
+        );
+        manager.document_opened(&rust_file, "fn main() {}\n");
+        manager.document_opened(&missing_file, "{}");
+        wait_event(&mut events_rx, |event| {
+            matches!(
+                event,
+                LspEvent::ServerState {
+                    language,
+                    state: LspServerState::Ready,
+                    ..
+                } if language == "rust"
+            )
+        });
+        wait_event(&mut events_rx, |event| {
+            matches!(
+                event,
+                LspEvent::ServerState {
+                    language,
+                    state: LspServerState::Offline,
+                    ..
+                } if language == "missing"
+            )
+        });
+
+        let ids = manager.workspace_symbols("needle");
+        assert_eq!(ids.len(), 1);
+        manager.complete_request(ids[0]);
+        assert!(manager.request_servers.is_empty());
+
+        let rust_key = ServerKey {
+            language: "rust".to_owned(),
+            root_key: normalize_path_key(&root),
+        };
+        let original_tx = manager.servers.get_mut(&rust_key).unwrap().tx.take();
+        assert!(original_tx.is_some());
+        let (closed_tx, closed_rx) = unbounded();
+        drop(closed_rx);
+        manager.servers.get_mut(&rust_key).unwrap().tx = Some(closed_tx);
+        let ids = manager.workspace_symbols("needle");
+        assert!(ids.is_empty());
+        assert!(manager.request_servers.is_empty());
+        manager.servers.get_mut(&rust_key).unwrap().tx = original_tx;
+        manager.shutdown_blocking(Duration::from_millis(500));
     }
 }

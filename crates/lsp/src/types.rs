@@ -74,6 +74,14 @@ pub struct LspLocation {
     pub range: LspRange,
 }
 
+/// Which navigation request produced a `NavigationResult` event.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum NavigationKind {
+    Declaration,
+    Implementation,
+    TypeDefinition,
+}
+
 /// Parsed hover result.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LspHover {
@@ -223,12 +231,22 @@ fn hover_contents_to_string(contents: &Value) -> Option<String> {
 }
 
 /// LSP `languageId` for a configured language key and file path.
-pub fn lsp_language_id(language_key: &str, path: &Path) -> String {
+pub fn lsp_language_id(
+    language_key: &str,
+    path: &Path,
+    language_ids: &BTreeMap<String, String>,
+) -> String {
     let extension = path
         .extension()
         .and_then(|ext| ext.to_str())
         .unwrap_or_default()
         .to_ascii_lowercase();
+    if let Some(language_id) = language_ids
+        .get(&extension)
+        .or_else(|| language_ids.get("*"))
+    {
+        return language_id.clone();
+    }
     match (language_key, extension.as_str()) {
         ("rust", _) => "rust".to_owned(),
         ("python", _) => "python".to_owned(),
@@ -236,8 +254,6 @@ pub fn lsp_language_id(language_key: &str, path: &Path) -> String {
         ("typescript", _) => "typescript".to_owned(),
         ("javascript", "jsx") => "javascriptreact".to_owned(),
         ("javascript", _) => "javascript".to_owned(),
-        ("cpp", "c") | ("cpp", "h") => "c".to_owned(),
-        ("cpp", _) => "cpp".to_owned(),
         _ => language_key.to_owned(),
     }
 }
@@ -740,11 +756,237 @@ pub fn parse_prepare_rename_result(result: &Value) -> Option<PrepareRenameResult
     Some(PrepareRenameResult { range, placeholder })
 }
 
-/// One text edit inside a `WorkspaceEdit`.
+/// Formatting options sent with document formatting requests.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FormattingOptions {
+    pub tab_size: u32,
+    pub insert_spaces: bool,
+    pub trim_trailing_whitespace: Option<bool>,
+    pub insert_final_newline: Option<bool>,
+}
+
+impl FormattingOptions {
+    pub fn new(tab_size: u32, insert_spaces: bool) -> Self {
+        Self {
+            tab_size,
+            insert_spaces,
+            trim_trailing_whitespace: None,
+            insert_final_newline: None,
+        }
+    }
+
+    pub fn to_json(&self) -> Value {
+        let mut value = json!({"tabSize": self.tab_size, "insertSpaces": self.insert_spaces});
+        if let Some(enabled) = self.trim_trailing_whitespace {
+            value["trimTrailingWhitespace"] = json!(enabled);
+        }
+        if let Some(enabled) = self.insert_final_newline {
+            value["insertFinalNewline"] = json!(enabled);
+        }
+        value
+    }
+}
+
+/// One text edit inside a `WorkspaceEdit` or formatting response.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LspTextEdit {
     pub range: LspRange,
     pub new_text: String,
+}
+
+pub fn parse_text_edits_result(result: &Value) -> Vec<LspTextEdit> {
+    result
+        .as_array()
+        .map(|items| {
+            items
+                .iter()
+                .filter_map(|item| {
+                    Some(LspTextEdit {
+                        range: parse_range(item.get("range")?)?,
+                        new_text: item.get("newText")?.as_str()?.to_owned(),
+                    })
+                })
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum SymbolKind {
+    File,
+    Module,
+    Namespace,
+    Package,
+    Class,
+    Method,
+    Property,
+    Field,
+    Constructor,
+    Enum,
+    Interface,
+    Function,
+    Variable,
+    Constant,
+    String,
+    Number,
+    Boolean,
+    Array,
+    Object,
+    Key,
+    Null,
+    EnumMember,
+    Struct,
+    Event,
+    Operator,
+    TypeParameter,
+    #[default]
+    Unknown,
+}
+
+impl SymbolKind {
+    pub fn from_lsp_number(value: i64) -> Self {
+        match value {
+            1 => Self::File,
+            2 => Self::Module,
+            3 => Self::Namespace,
+            4 => Self::Package,
+            5 => Self::Class,
+            6 => Self::Method,
+            7 => Self::Property,
+            8 => Self::Field,
+            9 => Self::Constructor,
+            10 => Self::Enum,
+            11 => Self::Interface,
+            12 => Self::Function,
+            13 => Self::Variable,
+            14 => Self::Constant,
+            15 => Self::String,
+            16 => Self::Number,
+            17 => Self::Boolean,
+            18 => Self::Array,
+            19 => Self::Object,
+            20 => Self::Key,
+            21 => Self::Null,
+            22 => Self::EnumMember,
+            23 => Self::Struct,
+            24 => Self::Event,
+            25 => Self::Operator,
+            26 => Self::TypeParameter,
+            _ => Self::Unknown,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DocumentSymbol {
+    pub name: String,
+    pub detail: Option<String>,
+    pub kind: SymbolKind,
+    pub range: LspRange,
+    pub selection_range: LspRange,
+    pub children: Vec<DocumentSymbol>,
+    pub deprecated: Option<bool>,
+}
+
+pub fn parse_document_symbol_result(result: &Value) -> Vec<DocumentSymbol> {
+    result
+        .as_array()
+        .map(|items| items.iter().filter_map(parse_document_symbol).collect())
+        .unwrap_or_default()
+}
+
+fn parse_document_symbol(value: &Value) -> Option<DocumentSymbol> {
+    let name = value.get("name")?.as_str()?.to_owned();
+    let kind = value
+        .get("kind")
+        .and_then(Value::as_i64)
+        .map(SymbolKind::from_lsp_number)
+        .unwrap_or_default();
+    let detail = value
+        .get("detail")
+        .and_then(Value::as_str)
+        .or_else(|| value.get("containerName").and_then(Value::as_str))
+        .map(str::to_owned);
+    let (range, selection_range, children) = if value.get("location").is_some() {
+        let range = parse_range(value.get("location")?.get("range")?)?;
+        (range, range, Vec::new())
+    } else {
+        let range = parse_range(value.get("range")?)?;
+        let selection_range = parse_range(value.get("selectionRange")?)?;
+        let children = value
+            .get("children")
+            .and_then(Value::as_array)
+            .map(|items| items.iter().filter_map(parse_document_symbol).collect())
+            .unwrap_or_default();
+        (range, selection_range, children)
+    };
+    Some(DocumentSymbol {
+        name,
+        detail,
+        kind,
+        range,
+        selection_range,
+        children,
+        deprecated: value.get("deprecated").and_then(Value::as_bool),
+    })
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WorkspaceSymbol {
+    pub name: String,
+    pub kind: SymbolKind,
+    pub location: LspLocation,
+    pub container_name: Option<String>,
+}
+
+pub fn parse_workspace_symbols_result(result: &Value) -> Vec<WorkspaceSymbol> {
+    result
+        .as_array()
+        .map(|items| {
+            items
+                .iter()
+                .filter_map(|item| {
+                    let name = item.get("name")?.as_str()?.to_owned();
+                    let kind = item
+                        .get("kind")
+                        .and_then(Value::as_i64)
+                        .map(SymbolKind::from_lsp_number)
+                        .unwrap_or_default();
+                    let loc = item.get("location")?;
+                    let uri = loc.get("uri").and_then(Value::as_str)?;
+                    let path = file_uri_to_path(uri)?;
+                    let range = loc
+                        .get("range")
+                        .filter(|value| !value.is_null())
+                        .and_then(parse_range)
+                        .or_else(|| {
+                            item.get("range")
+                                .filter(|value| !value.is_null())
+                                .and_then(parse_range)
+                        })
+                        .or_else(|| {
+                            item.get("fullRange")
+                                .filter(|value| !value.is_null())
+                                .and_then(parse_range)
+                        })
+                        .unwrap_or_default();
+                    Some(WorkspaceSymbol {
+                        name,
+                        kind,
+                        location: LspLocation { path, range },
+                        container_name: item
+                            .get("containerName")
+                            .and_then(Value::as_str)
+                            .map(str::to_owned),
+                    })
+                })
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+pub fn parse_references_result(result: &Value) -> Vec<LspLocation> {
+    parse_definition_result(result)
 }
 
 /// Edits grouped per file path, sorted in ascending document order.
@@ -1109,17 +1351,73 @@ mod tests {
 
     #[test]
     fn maps_language_ids_per_file_extension() {
+        let empty = BTreeMap::new();
         assert_eq!(
-            lsp_language_id("typescript", Path::new("a.tsx")),
+            lsp_language_id("typescript", Path::new("a.tsx"), &empty),
             "typescriptreact"
         );
         assert_eq!(
-            lsp_language_id("javascript", Path::new("a.jsx")),
+            lsp_language_id("typescript", Path::new("a.ts"), &empty),
+            "typescript"
+        );
+        assert_eq!(
+            lsp_language_id("javascript", Path::new("a.jsx"), &empty),
             "javascriptreact"
         );
-        assert_eq!(lsp_language_id("cpp", Path::new("a.c")), "c");
-        assert_eq!(lsp_language_id("cpp", Path::new("a.cpp")), "cpp");
-        assert_eq!(lsp_language_id("rust", Path::new("a.rs")), "rust");
+        assert_eq!(
+            lsp_language_id("javascript", Path::new("a.js"), &empty),
+            "javascript"
+        );
+        assert_eq!(lsp_language_id("rust", Path::new("a.rs"), &empty), "rust");
+        assert_eq!(
+            lsp_language_id("python", Path::new("a.py"), &empty),
+            "python"
+        );
+        assert_eq!(
+            lsp_language_id("cpp", Path::new("a.c"), &empty),
+            "cpp",
+            "without an extension mapping C falls back to the language key"
+        );
+        assert_eq!(
+            lsp_language_id("custom", Path::new("a.unknown"), &empty),
+            "custom"
+        );
+    }
+
+    #[test]
+    fn maps_language_ids_from_extension_mapping_before_fallbacks() {
+        let cpp_ids = BTreeMap::from([
+            ("*".to_owned(), "cpp".to_owned()),
+            ("c".to_owned(), "c".to_owned()),
+            ("h".to_owned(), "cpp".to_owned()),
+        ]);
+        assert_eq!(lsp_language_id("cpp", Path::new("a.c"), &cpp_ids), "c");
+        assert_eq!(
+            lsp_language_id("cpp", Path::new("a.H"), &cpp_ids),
+            "cpp",
+            "extension lookup is case-insensitive"
+        );
+        assert_eq!(lsp_language_id("cpp", Path::new("a.cpp"), &cpp_ids), "cpp");
+        assert_eq!(lsp_language_id("cpp", Path::new("a.h"), &cpp_ids), "cpp");
+
+        let custom = BTreeMap::from([
+            ("*".to_owned(), "generic".to_owned()),
+            ("foo".to_owned(), "custom-foo".to_owned()),
+        ]);
+        assert_eq!(
+            lsp_language_id("custom", Path::new("a.foo"), &custom),
+            "custom-foo",
+            "exact extension mapping overrides the wildcard"
+        );
+        assert_eq!(
+            lsp_language_id("custom", Path::new("a.bar"), &custom),
+            "generic"
+        );
+        assert_eq!(
+            lsp_language_id("rust", Path::new("a.rs"), &custom),
+            "generic",
+            "configured mappings take precedence over generic fallbacks"
+        );
     }
 
     #[test]
@@ -1521,5 +1819,106 @@ mod tests {
         assert_eq!(json["source"], "rustc");
         assert_eq!(json["code"], "W1");
         assert_eq!(json["range"]["start"]["character"], 2);
+    }
+
+    #[test]
+    fn parses_formatting_edits_and_null_results() {
+        let edits = parse_text_edits_result(&json!([
+            {"range": {"start": {"line": 0, "character": 1}, "end": {"line": 0, "character": 2}}, "newText": "a"},
+            {"range": {"start": {"line": 1, "character": 0}, "end": {"line": 1, "character": 0}}, "newText": "b"},
+            {"range": {}, "newText": "invalid"}
+        ]));
+        assert_eq!(edits.len(), 2);
+        assert_eq!(edits[0].new_text, "a");
+        assert!(parse_text_edits_result(&Value::Null).is_empty());
+        assert_eq!(
+            FormattingOptions::new(4, true).to_json(),
+            json!({"tabSize": 4, "insertSpaces": true})
+        );
+    }
+
+    #[test]
+    fn parses_hierarchical_and_flat_document_symbols() {
+        let hierarchical = parse_document_symbol_result(&json!([{
+            "name": "Outer", "kind": 5, "detail": "struct", "deprecated": true,
+            "range": {"start": {"line": 0, "character": 0}, "end": {"line": 3, "character": 0}},
+            "selectionRange": {"start": {"line": 0, "character": 7}, "end": {"line": 0, "character": 12}},
+            "children": [{"name": "field", "kind": 8, "range": {"start": {"line": 1, "character": 0}, "end": {"line": 1, "character": 4}}, "selectionRange": {"start": {"line": 1, "character": 0}, "end": {"line": 1, "character": 4}}}]
+        }]));
+        assert_eq!(hierarchical.len(), 1);
+        assert_eq!(hierarchical[0].kind, SymbolKind::Class);
+        assert_eq!(hierarchical[0].children[0].name, "field");
+        assert_eq!(hierarchical[0].deprecated, Some(true));
+
+        let flat = parse_document_symbol_result(&json!([{
+            "name": "method", "kind": 6, "containerName": "Outer",
+            "location": {"uri": "file:///tmp/a.rs", "range": {"start": {"line": 4, "character": 0}, "end": {"line": 4, "character": 3}}}
+        }]));
+        assert_eq!(flat.len(), 1);
+        assert_eq!(flat[0].detail.as_deref(), Some("Outer"));
+        assert!(flat[0].children.is_empty());
+        assert_eq!(flat[0].range, flat[0].selection_range);
+    }
+
+    #[test]
+    fn parses_workspace_symbols_and_references_tolerantly() {
+        let symbols = parse_workspace_symbols_result(&json!([
+            {"name": "new", "kind": 12, "location": {"uri": "file:///tmp/new.rs", "range": {"start": {"line": 1, "character": 2}, "end": {"line": 1, "character": 5}}}},
+            {"name": "old", "kind": 12, "containerName": "mod", "location": {"uri": "file:///tmp/old.rs"}, "range": {"start": {"line": 2, "character": 0}, "end": {"line": 2, "character": 3}}},
+            {"name": "bad", "kind": 1, "location": {}}, null
+        ]));
+        assert_eq!(symbols.len(), 2);
+        assert_eq!(symbols[0].location.range.start.line, 1);
+        assert_eq!(symbols[1].location.range.start.line, 2);
+        assert_eq!(symbols[1].container_name.as_deref(), Some("mod"));
+        assert_eq!(parse_workspace_symbols_result(&Value::Null).len(), 0);
+        let references = parse_references_result(&json!([
+            {"uri": "file:///tmp/ref.rs", "range": {"start": {"line": 9, "character": 1}, "end": {"line": 9, "character": 4}}},
+            {"uri": "bad://uri", "range": {"start": {"line": 0, "character": 0}, "end": {"line": 0, "character": 1}}}
+        ]));
+        assert_eq!(references.len(), 1);
+    }
+
+    #[test]
+    fn parses_workspace_symbol_locations_without_ranges() {
+        let symbols = parse_workspace_symbols_result(&json!([
+            {"name": "uri-only", "kind": 12, "location": {"uri": "file:///tmp/a.rs"}},
+            {
+                "name": "null-range-item",
+                "kind": 12,
+                "location": {"uri": "file:///tmp/b.rs", "range": null},
+                "range": {"start": {"line": 7, "character": 0}, "end": {"line": 7, "character": 2}}
+            },
+            {
+                "name": "null-range-full",
+                "kind": 12,
+                "location": {"uri": "file:///tmp/c.rs", "range": null},
+                "fullRange": {"start": {"line": 8, "character": 0}, "end": {"line": 8, "character": 4}}
+            },
+            {"name": "null-range-none", "kind": 12, "location": {"uri": "file:///tmp/d.rs", "range": null}},
+            {
+                "name": "legacy",
+                "kind": 12,
+                "location": {
+                    "uri": "file:///tmp/e.rs",
+                    "range": {"start": {"line": 9, "character": 1}, "end": {"line": 9, "character": 3}}
+                },
+                "range": {"start": {"line": 99, "character": 0}, "end": {"line": 99, "character": 1}}
+            },
+            {"name": "bad-uri", "kind": 12, "location": {"uri": "not-a-file-uri"}},
+            {"name": "missing-uri", "kind": 12, "location": {}},
+            null,
+            42
+        ]));
+        assert_eq!(symbols.len(), 5);
+        let lines: Vec<u32> = symbols
+            .iter()
+            .map(|symbol| symbol.location.range.start.line)
+            .collect();
+        assert_eq!(lines, vec![0, 7, 8, 0, 9]);
+        assert_eq!(symbols[0].location.path, PathBuf::from("/tmp/a.rs"));
+        assert_eq!(symbols[0].location.range, LspRange::default());
+        assert_eq!(symbols[3].location.path, PathBuf::from("/tmp/d.rs"));
+        assert_eq!(symbols[4].location.range.start.line, 9);
     }
 }

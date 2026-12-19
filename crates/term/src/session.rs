@@ -22,9 +22,11 @@ use crate::emulator::{SnapshotMeta, build_snapshot, color_for_index, map_modes};
 use crate::error::TermError;
 use crate::event::{SessionId, TerminalEvent};
 use crate::notification::OscNotificationScanner;
+use crate::osc_metadata::{OscMetadataScanner, TerminalMetadata};
 use crate::process_tree::ProcessTreeGuard;
 use crate::query::CsiSizeQueryScanner;
-use crate::types::{ExitInfo, TermPalette, TerminalModes, TerminalSnapshot};
+use crate::search::{extract_grid, search_extracted};
+use crate::types::{ExitInfo, TermPalette, TerminalModes, TerminalSearchMatch, TerminalSnapshot};
 
 /// Everything needed to launch one PTY session.
 #[derive(Debug, Clone)]
@@ -562,6 +564,7 @@ struct SessionState {
     rows: u16,
     exited: Option<ExitInfo>,
     snapshot: Option<Arc<TerminalSnapshot>>,
+    metadata: TerminalMetadata,
 }
 
 struct SharedSession {
@@ -579,6 +582,21 @@ impl SharedSession {
         self.cell_size
             .store(pack_cell_size(cell_width, cell_height), Ordering::Release);
         Ok(())
+    }
+
+    /// Extract grid rows under the state lock, then run text matching and
+    /// result construction after releasing it so PTY readers are not blocked.
+    fn search_scrollback(
+        &self,
+        query: &str,
+        case_sensitive: bool,
+        limit: usize,
+    ) -> Vec<TerminalSearchMatch> {
+        let extracted = {
+            let state = lock_unpoisoned(&self.state);
+            extract_grid(state.term.grid())
+        };
+        search_extracted(&extracted, query, case_sensitive, limit)
     }
 }
 
@@ -800,6 +818,7 @@ impl TerminalSession {
                 rows,
                 exited: None,
                 snapshot: None,
+                metadata: TerminalMetadata::default(),
             }),
             pending,
             size,
@@ -815,6 +834,7 @@ impl TerminalSession {
             .spawn(move || {
                 let mut buffer = [0_u8; 16 * 1024];
                 let mut scanner = OscNotificationScanner::new();
+                let mut meta_scanner = OscMetadataScanner::new();
                 let mut size_query_scanner = CsiSizeQueryScanner::new();
                 let mut osc_scanner = OscSegmentScanner::default();
                 let mut segment_ends = Vec::new();
@@ -829,6 +849,13 @@ impl TerminalSession {
                                 let _ = reader_listener.events.send(TerminalEvent::Notification {
                                     id: reader_listener.id,
                                 });
+                            }
+                            if meta_scanner.feed(chunk) {
+                                let mut state = lock_unpoisoned(&reader_shared.state);
+                                if state.metadata != *meta_scanner.metadata() {
+                                    state.metadata = meta_scanner.metadata().clone();
+                                    state.snapshot = None;
+                                }
                             }
                             let size_queries = size_query_scanner.feed(chunk);
                             let (cols, rows) = advance_chunk(
@@ -1041,10 +1068,23 @@ impl TerminalSession {
                 palette: &palette,
                 title,
                 exit: state.exited,
+                progress: state.metadata.progress,
+                shell: state.metadata.shell.clone(),
             },
         ));
         state.snapshot = Some(snapshot.clone());
         snapshot
+    }
+
+    /// Search the retained scrollback and viewport for `query`. `line` in the
+    /// results counts from the topmost retained row (0 = oldest scrollback).
+    pub fn search_scrollback(
+        &self,
+        query: &str,
+        case_sensitive: bool,
+        limit: usize,
+    ) -> Vec<TerminalSearchMatch> {
+        self.shared.search_scrollback(query, case_sensitive, limit)
     }
 
     pub fn modes(&self) -> TerminalModes {
@@ -1279,6 +1319,7 @@ mod tests {
                 rows,
                 exited: None,
                 snapshot: None,
+                metadata: TerminalMetadata::default(),
             }),
             pending,
             size,
@@ -1331,6 +1372,25 @@ mod tests {
         fn cell_size(&self) -> (u16, u16) {
             self.listener.current_cell_size()
         }
+    }
+
+    #[test]
+    fn shared_session_search_scrollback_matches_outside_lock() {
+        let mut harness = listener_harness(24, 2, Osc52::OnlyCopy);
+        harness.feed(b"first Alpha line\r\nsecond line\r\nthird alpha here\r\nfourth ALPHA\r\n");
+        let insensitive = harness.shared.search_scrollback("alpha", false, 100);
+        assert_eq!(insensitive.len(), 3, "{insensitive:?}");
+        assert_eq!((insensitive[0].start_col, insensitive[0].end_col), (6, 11));
+        assert_eq!(insensitive[0].preview, "first Alpha line");
+        assert!(insensitive[1].preview.contains("third alpha"));
+        assert!(insensitive[2].preview.contains("ALPHA"));
+        let sensitive = harness.shared.search_scrollback("Alpha", true, 100);
+        assert_eq!(sensitive.len(), 1);
+        assert_eq!(sensitive[0].preview, "first Alpha line");
+        assert_eq!(harness.shared.search_scrollback("alpha", false, 2).len(), 2);
+        // The state lock is free again after searching.
+        let state = lock_unpoisoned(&harness.shared.state);
+        assert_eq!(state.cols, 24);
     }
 
     #[test]

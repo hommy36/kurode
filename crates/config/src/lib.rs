@@ -11,9 +11,21 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
+pub mod keybindings;
 pub mod languages;
+pub mod workspace;
 
-pub use languages::{LanguageConfig, LanguagesConfig, LspServerConfig, load_languages};
+pub use keybindings::{
+    KEYBINDINGS_FILE_NAME, KeybindingPreset, KeybindingRule, KeybindingsConfig, LoadedKeybindings,
+};
+pub use languages::{
+    LanguageConfig, LanguagesConfig, LspServerConfig, load_languages, load_languages_with_base,
+};
+pub use workspace::{
+    LoadedWorkspaceConfig, ResolvedWorkspaceFolder, WORKSPACE_DIR_NAME, WORKSPACE_FILE_NAME,
+    WorkspaceConfig, WorkspaceFolder, load_from_file as load_workspace_from_file,
+    load_from_root as load_workspace_from_root, workspace_config_path,
+};
 
 /// Default built-in theme name.
 pub const DEFAULT_THEME: &str = "tokyo-night";
@@ -433,6 +445,15 @@ pub struct LoadedConfig {
 /// Load `config.toml`, optional `languages.toml` and all `themes/*.toml`
 /// from the given directory.
 pub fn load_from_dir(config_dir: &Path) -> Result<LoadedConfig, ConfigError> {
+    load_from_dir_with_base(config_dir, LanguagesConfig::builtin())
+}
+
+/// Like [`load_from_dir`], but overlays `languages.toml` on top of `base`
+/// (for example the built-in matrix plus registered extensions).
+pub fn load_from_dir_with_base(
+    config_dir: &Path,
+    base_languages: LanguagesConfig,
+) -> Result<LoadedConfig, ConfigError> {
     let config_path = config_dir.join(CONFIG_FILE_NAME);
     let mut warnings = Vec::new();
     if let Ok(text) = fs::read_to_string(&config_path)
@@ -454,11 +475,11 @@ pub fn load_from_dir(config_dir: &Path) -> Result<LoadedConfig, ConfigError> {
         warnings.push("editor.word_wrap is not supported yet; lines render unwrapped".to_owned());
     }
     let languages_path = config_dir.join(LANGUAGES_FILE_NAME);
-    let languages = match load_languages(config_dir) {
+    let languages = match load_languages_with_base(config_dir, base_languages.clone()) {
         Ok(languages) => languages,
         Err(error) => {
             warnings.push(format!("languages.toml: {error}"));
-            LanguagesConfig::builtin()
+            base_languages
         }
     };
     let (themes, theme_warnings) = load_themes_lenient(&config_dir.join(THEMES_DIR_NAME));
@@ -1059,6 +1080,68 @@ mod tests {
         .unwrap();
         let loaded = load_from_dir(root).unwrap();
         assert_eq!(loaded.languages, LanguagesConfig::builtin());
+        assert!(
+            loaded
+                .warnings
+                .iter()
+                .any(|warning| warning.contains("languages.toml")),
+            "{:?}",
+            loaded.warnings
+        );
+    }
+
+    #[test]
+    fn loads_languages_toml_on_custom_base_and_falls_back_to_base() {
+        let mut base = LanguagesConfig::builtin();
+        base.languages.insert(
+            "cpp".to_owned(),
+            LanguageConfig {
+                extensions: vec!["cpp".to_owned()],
+                root_markers: vec!["CMakeLists.txt".to_owned()],
+                lsp: None,
+                fallbacks: Vec::new(),
+                language_ids: BTreeMap::new(),
+            },
+        );
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+
+        let loaded = load_from_dir_with_base(root, base.clone()).unwrap();
+        assert_eq!(loaded.languages, base);
+        assert!(loaded.languages_path.is_none());
+        assert!(loaded.languages.language("rust").is_some());
+
+        fs::write(
+            root.join(LANGUAGES_FILE_NAME),
+            "[languages.cpp]\nlsp = { cmd = \"clangd\", args = [\"--background-index\"] }\n",
+        )
+        .unwrap();
+        let loaded = load_from_dir_with_base(root, base.clone()).unwrap();
+        let cpp = loaded.languages.language("cpp").unwrap();
+        assert_eq!(cpp.lsp.as_ref().unwrap().cmd, "clangd");
+        assert_eq!(cpp.extensions, vec!["cpp"]);
+        assert!(loaded.languages_path.is_some());
+
+        fs::write(
+            root.join(LANGUAGES_FILE_NAME),
+            "[languages.cpp]\nlsp = { cmd = \"\", args = [] }\n",
+        )
+        .unwrap();
+        let loaded = load_from_dir_with_base(root, base.clone()).unwrap();
+        assert_eq!(loaded.languages, base);
+        assert!(
+            loaded
+                .warnings
+                .iter()
+                .any(|warning| warning.contains("languages.toml")),
+            "{:?}",
+            loaded.warnings
+        );
+
+        fs::write(root.join(LANGUAGES_FILE_NAME), "[languages.cpp\nbroken").unwrap();
+        let loaded = load_from_dir_with_base(root, base).unwrap();
+        assert!(loaded.languages.language("cpp").is_some());
+        assert!(loaded.languages.language("rust").is_some());
         assert!(
             loaded
                 .warnings

@@ -253,7 +253,11 @@ fn relative_in_workdir(path: &Path, workdir: &Path) -> Option<PathBuf> {
     None
 }
 
-fn resolve_tree_path(repo: &Repository, tree: &git2::Tree, relative: &Path) -> Option<PathBuf> {
+pub(crate) fn resolve_tree_path(
+    repo: &Repository,
+    tree: &git2::Tree,
+    relative: &Path,
+) -> Option<PathBuf> {
     let mut current_oid = tree.id();
     let mut actual = PathBuf::new();
     let mut components = 0usize;

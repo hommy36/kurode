@@ -8,8 +8,8 @@ use alacritty_terminal::term::color::Colors;
 use alacritty_terminal::vte::ansi::{Color as AnsiColor, NamedColor};
 
 use crate::types::{
-    ExitInfo, RgbColor, SnapCell, SnapCursor, SnapFlags, TermPalette, TerminalModes,
-    TerminalSnapshot, map_cursor_shape,
+    ExitInfo, RgbColor, ShellIntegration, SnapCell, SnapCursor, SnapFlags, SnapHyperlink,
+    TermPalette, TerminalModes, TerminalProgress, TerminalSnapshot, map_cursor_shape,
 };
 
 pub(crate) fn map_modes(mode: alacritty_terminal::term::TermMode) -> TerminalModes {
@@ -107,6 +107,8 @@ pub(crate) struct SnapshotMeta<'a> {
     pub palette: &'a TermPalette,
     pub title: Option<String>,
     pub exit: Option<ExitInfo>,
+    pub progress: Option<TerminalProgress>,
+    pub shell: ShellIntegration,
 }
 
 /// Build a full viewport snapshot from a terminal instance.
@@ -125,12 +127,12 @@ pub(crate) fn build_snapshot<T: EventListener>(
         flags: SnapFlags::empty(),
     };
     let mut cells = vec![blank; cell_count];
-
     let render = term.renderable_content();
     let display_offset = render.display_offset;
     let mode = map_modes(render.mode);
     let colors = render.colors;
     let render_cursor = render.cursor;
+    let mut hyperlink_cells: Vec<(u16, u16, String, Option<String>)> = Vec::new();
 
     for indexed in render.display_iter {
         let row = indexed.point.line.0 + display_offset as i32;
@@ -139,6 +141,14 @@ pub(crate) fn build_snapshot<T: EventListener>(
             continue;
         }
         let cell: &Cell = indexed.cell;
+        if let Some(link) = cell.hyperlink() {
+            hyperlink_cells.push((
+                row as u16,
+                col as u16,
+                link.uri().to_owned(),
+                Some(link.id().to_owned()),
+            ));
+        }
         let target = &mut cells[row as usize * cols as usize + col];
         *target = SnapCell {
             ch: if cell.c == '\0' { ' ' } else { cell.c },
@@ -149,6 +159,27 @@ pub(crate) fn build_snapshot<T: EventListener>(
             bg: resolve_color(cell.bg, meta.palette, colors),
             flags: SnapFlags::from_cell_flags(cell.flags),
         };
+    }
+
+    hyperlink_cells.sort_by_key(|(row, col, ..)| (*row, *col));
+    let mut hyperlinks: Vec<SnapHyperlink> = Vec::new();
+    for (row, col, uri, id) in hyperlink_cells {
+        if let Some(last) = hyperlinks.last_mut()
+            && last.row == row
+            && last.end_col == col
+            && last.uri == uri
+            && last.id == id
+        {
+            last.end_col = col.saturating_add(1);
+            continue;
+        }
+        hyperlinks.push(SnapHyperlink {
+            uri,
+            id,
+            row,
+            start_col: col,
+            end_col: col.saturating_add(1),
+        });
     }
 
     let cursor_row = render_cursor.point.line.0 + display_offset as i32;
@@ -175,6 +206,9 @@ pub(crate) fn build_snapshot<T: EventListener>(
         history_size: term.history_size(),
         title: meta.title,
         exit: meta.exit,
+        progress: meta.progress,
+        shell: meta.shell,
+        hyperlinks,
     }
 }
 
@@ -262,6 +296,8 @@ mod tests {
                 palette: &TermPalette::default(),
                 title: None,
                 exit: None,
+                progress: None,
+                shell: ShellIntegration::default(),
             },
         )
     }
@@ -282,6 +318,31 @@ mod tests {
         assert_eq!(snap.cell(0, 0).unwrap().bg, palette.background);
         assert_eq!(snap.cursor.col, 7);
         assert!(snap.cursor.visible);
+    }
+
+    #[test]
+    fn captures_osc8_hyperlinks_as_cell_runs() {
+        let (mut term, mut parser, _) = harness(20, 2, 100);
+        feed(
+            &mut parser,
+            &mut term,
+            b"\x1b]8;;https://example.com\x1b\\LINK\x1b]8;;\x1b\\ plain",
+        );
+        let snap = snapshot(&term, 20, 2);
+        assert_eq!(snap.row_text(0).trim_end(), "LINK plain");
+        assert_eq!(snap.hyperlinks.len(), 1, "{:?}", snap.hyperlinks);
+        let link = &snap.hyperlinks[0];
+        assert_eq!(link.uri, "https://example.com");
+        assert_eq!((link.row, link.start_col, link.end_col), (0, 0, 4));
+        assert_eq!(
+            snap.hyperlink_at(0, 0).map(|l| l.uri.as_str()),
+            Some("https://example.com")
+        );
+        assert_eq!(
+            snap.hyperlink_at(0, 3).map(|l| l.uri.as_str()),
+            Some("https://example.com")
+        );
+        assert!(snap.hyperlink_at(0, 4).is_none());
     }
 
     #[test]

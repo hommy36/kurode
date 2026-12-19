@@ -1,0 +1,19 @@
+id = "kurode.cpp"
+name = "C/C++"
+version = "0.1.0"
+description = "C and C++ language support backed by clangd"
+activation = ["onLanguage:cpp"]
+
+[[languages]]
+id = "cpp"
+extensions = ["c", "h", "cpp", "hpp", "cc", "cxx", "hh", "hxx", "inl"]
+root_markers = ["compile_commands.json", "build/compile_commands.json", "CMakeLists.txt", ".clangd", "compile_flags.txt"]
+
+[languages.lsp]
+cmd = "clangd"
+args = ["--background-index"]
+
+[languages.language_ids]
+"*" = "cpp"
+"c" = "c"
+"h" = "cpp"

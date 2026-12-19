@@ -1,0 +1,5 @@
+id = "kurode.cmake"
+name = "CMake"
+version = "0.1.0"
+description = "CMake project discovery and build tasks"
+activation = ["onWorkspaceContains:CMakeLists.txt", "onWorkspaceContains:CMakePresets.json"]

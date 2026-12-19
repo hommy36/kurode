@@ -109,6 +109,17 @@ impl TerminalManager {
         self.session(id).map(TerminalSession::snapshot)
     }
 
+    pub fn search_scrollback(
+        &self,
+        id: SessionId,
+        query: &str,
+        case_sensitive: bool,
+        limit: usize,
+    ) -> Option<Vec<crate::TerminalSearchMatch>> {
+        self.session(id)
+            .map(|session| session.search_scrollback(query, case_sensitive, limit))
+    }
+
     pub fn modes(&self, id: SessionId) -> Option<TerminalModes> {
         self.session(id).map(TerminalSession::modes)
     }

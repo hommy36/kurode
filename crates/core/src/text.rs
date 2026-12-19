@@ -560,6 +560,414 @@ impl TextBuffer {
         }
     }
 
+    /// First and last logical line covered by the current selection (or the
+    /// cursor line when there is no selection). A selection ending at column 0
+    /// does not include that trailing line.
+    fn selected_line_bounds(&self) -> (usize, usize) {
+        let Some(selection) = self.selection() else {
+            let line = self.cursor().line;
+            return (line, line);
+        };
+        let mut last = selection.end.line;
+        if selection.end.col == 0 && last > selection.start.line {
+            last -= 1;
+        }
+        (selection.start.line, last)
+    }
+
+    fn line_full_end_char(&self, line: usize) -> usize {
+        if line + 1 < self.rope.len_lines() {
+            self.rope.line_to_char(line + 1)
+        } else {
+            self.rope.line_to_char(line) + self.line_len(line)
+        }
+    }
+
+    fn line_block_span(&self, first: usize, last: usize) -> (usize, usize, bool) {
+        let start = self.rope.line_to_char(first);
+        let end = self.line_full_end_char(last);
+        let trailing_newline = end > self.rope.line_to_char(last) + self.line_len(last);
+        (start, end, trailing_newline)
+    }
+
+    fn line_contents(&self, first: usize, last: usize) -> Vec<String> {
+        (first..=last).map(|line| self.line_text(line)).collect()
+    }
+
+    fn last_content_line(&self) -> usize {
+        let lines = self.rope.len_lines();
+        if lines > 1
+            && self.line_len(lines - 1) == 0
+            && self.rope.len_chars() > 0
+            && self.rope.char(self.rope.len_chars() - 1) == '\n'
+        {
+            lines - 2
+        } else {
+            lines.saturating_sub(1)
+        }
+    }
+
+    fn apply_structural_replacement(
+        &mut self,
+        start: usize,
+        end: usize,
+        inserted: &str,
+        cursor_after: Position,
+        anchor_after: Option<Position>,
+    ) -> bool {
+        let removed = self.rope.slice(start..end).to_string();
+        if removed == inserted {
+            let cursor_after = self.clamp_position(cursor_after);
+            let anchor_after = anchor_after.map(|anchor| self.clamp_position(anchor));
+            if cursor_after == self.cursor() && anchor_after == self.anchor() {
+                return false;
+            }
+            let before = self.snapshot();
+            self.cursor = cursor_after;
+            self.anchor = anchor_after;
+            self.preferred_visual_col = None;
+            self.merge_pending = false;
+            self.sync_merge_allowed = false;
+            let after = self.snapshot();
+            self.push_undo_entry(UndoKind::Other, Vec::new(), before, after);
+            return true;
+        }
+        let edit = TextEdit {
+            start,
+            removed,
+            inserted: inserted.to_owned(),
+        };
+        let before = self.snapshot();
+        self.apply_forward(std::slice::from_ref(&edit));
+        self.cursor = self.clamp_position(cursor_after);
+        self.anchor = anchor_after.map(|anchor| self.clamp_position(anchor));
+        self.preferred_visual_col = None;
+        self.merge_pending = false;
+        self.sync_merge_allowed = false;
+        let after = self.snapshot();
+        self.push_undo_entry(UndoKind::Other, vec![edit], before, after);
+        true
+    }
+
+    fn position_after_replacement(
+        &self,
+        start: usize,
+        end: usize,
+        replacement: &str,
+        new_offset: usize,
+    ) -> Position {
+        let replacement_chars = replacement.chars().count();
+        if new_offset <= start {
+            self.char_to_position(new_offset)
+        } else if new_offset <= start + replacement_chars {
+            let start_pos = self.char_to_position(start);
+            let prefix_chars = new_offset - start;
+            let mut line = start_pos.line;
+            let mut col = start_pos.col;
+            for ch in replacement.chars().take(prefix_chars) {
+                if ch == '\n' {
+                    line += 1;
+                    col = 0;
+                } else {
+                    col += 1;
+                }
+            }
+            Position::new(line, col)
+        } else {
+            let old_offset = end + (new_offset - start - replacement_chars);
+            self.char_to_position(old_offset)
+        }
+    }
+
+    /// Toggle a line-comment prefix on the current line or all selected lines.
+    /// Blank lines are left untouched; a single undo step restores the text,
+    /// cursor and selection.
+    pub fn toggle_line_comment(&mut self, prefix: &str) -> bool {
+        let prefix = prefix.trim();
+        if prefix.is_empty() {
+            return false;
+        }
+        let (first, last) = self.selected_line_bounds();
+        let contents = self.line_contents(first, last);
+        let nonblank = |line: &str| !line.trim().is_empty();
+        if !contents.iter().any(|line| nonblank(line)) {
+            return false;
+        }
+        let leading_ws = |line: &str| {
+            line.chars()
+                .take_while(|ch| *ch == ' ' || *ch == '\t')
+                .count()
+        };
+        let is_commented = |line: &str| line.trim_start_matches([' ', '\t']).starts_with(prefix);
+        let all_commented = contents
+            .iter()
+            .filter(|line| nonblank(line))
+            .all(|line| is_commented(line));
+        let mut new_contents = Vec::with_capacity(contents.len());
+        let mut deltas = Vec::with_capacity(contents.len());
+        if all_commented {
+            let prefix_chars = prefix.chars().count();
+            for line in &contents {
+                if !nonblank(line) {
+                    new_contents.push(line.clone());
+                    deltas.push(0isize);
+                    continue;
+                }
+                let indent = leading_ws(line);
+                let mut chars: Vec<char> = line.chars().collect();
+                let remove_count = prefix_chars
+                    + usize::from(
+                        indent + prefix_chars < chars.len() && chars[indent + prefix_chars] == ' ',
+                    );
+                chars.drain(indent..indent + remove_count);
+                deltas.push(-(remove_count as isize));
+                new_contents.push(chars.into_iter().collect());
+            }
+        } else {
+            let insertion = if prefix.ends_with(' ') {
+                prefix.to_owned()
+            } else {
+                format!("{prefix} ")
+            };
+            let insertion_chars = insertion.chars().count();
+            for line in &contents {
+                if !nonblank(line) || is_commented(line) {
+                    new_contents.push(line.clone());
+                    deltas.push(0);
+                    continue;
+                }
+                let indent = leading_ws(line);
+                let mut chars: Vec<char> = line.chars().collect();
+                let inserted: Vec<char> = insertion.chars().collect();
+                chars.splice(indent..indent, inserted);
+                deltas.push(insertion_chars as isize);
+                new_contents.push(chars.into_iter().collect());
+            }
+        }
+        let (start, end, trailing_newline) = self.line_block_span(first, last);
+        let mut replacement = new_contents.join("\n");
+        if trailing_newline {
+            replacement.push('\n');
+        }
+        let map_pos = |position: Position| -> Position {
+            if position.line >= first && position.line <= last {
+                let delta = deltas[position.line - first];
+                let col = (position.col as isize + delta).max(0) as usize;
+                Position::new(position.line, col)
+            } else {
+                position
+            }
+        };
+        let cursor_after = map_pos(self.cursor());
+        let anchor_after = self.anchor().map(map_pos);
+        self.apply_structural_replacement(start, end, &replacement, cursor_after, anchor_after)
+    }
+
+    /// Wrap or unwrap the current line/selected lines with block comment tokens.
+    pub fn toggle_block_comment(&mut self, start_marker: &str, end_marker: &str) -> bool {
+        if start_marker.is_empty() || end_marker.is_empty() {
+            return false;
+        }
+        let (first, last) = self.selected_line_bounds();
+        let start = self.rope.line_to_char(first);
+        let end = self.rope.line_to_char(last) + self.line_len(last);
+        let block = self.rope.slice(start..end).to_string();
+        if block.trim().is_empty() {
+            return false;
+        }
+        let marker_chars = start_marker.chars().count();
+        let (replacement, map_local): (String, Box<dyn Fn(usize) -> usize>) =
+            if block.trim_start().starts_with(start_marker)
+                && block.trim_end().ends_with(end_marker)
+            {
+                let lead = block.len() - block.trim_start().len();
+                let trailing = block.len() - block.trim_end().len();
+                let inner_end = block.len().saturating_sub(trailing + end_marker.len());
+                if lead + start_marker.len() <= inner_end {
+                    let lead_chars = block[..lead].chars().count();
+                    let marker_chars = start_marker.chars().count();
+                    let inner_end_chars = block[..inner_end].chars().count();
+                    let replacement = format!(
+                        "{}{}",
+                        &block[..lead],
+                        &block[lead + start_marker.len()..inner_end]
+                    );
+                    let map: Box<dyn Fn(usize) -> usize> = Box::new(move |local: usize| {
+                        if local <= lead_chars {
+                            local
+                        } else if local < lead_chars + marker_chars {
+                            lead_chars
+                        } else if local <= inner_end_chars {
+                            local - marker_chars
+                        } else {
+                            inner_end_chars - marker_chars
+                        }
+                    });
+                    (replacement, map)
+                } else {
+                    let replacement = format!("{start_marker}{block}{end_marker}");
+                    let map: Box<dyn Fn(usize) -> usize> =
+                        Box::new(move |local: usize| marker_chars + local);
+                    (replacement, map)
+                }
+            } else {
+                let replacement = format!("{start_marker}{block}{end_marker}");
+                let map: Box<dyn Fn(usize) -> usize> =
+                    Box::new(move |local: usize| marker_chars + local);
+                (replacement, map)
+            };
+        let replacement_chars = replacement.chars().count();
+        let map_pos = |position: Position| -> Position {
+            let old_offset = self.position_to_char(position);
+            let new_offset = if old_offset < start {
+                old_offset
+            } else if old_offset <= end {
+                start + map_local(old_offset - start)
+            } else {
+                let delta = replacement_chars as isize - (end - start) as isize;
+                (old_offset as isize + delta) as usize
+            };
+            self.position_after_replacement(start, end, &replacement, new_offset)
+        };
+        let cursor_after = map_pos(self.cursor());
+        let anchor_after = self.anchor().map(map_pos);
+        self.apply_structural_replacement(start, end, &replacement, cursor_after, anchor_after)
+    }
+
+    /// Move the current line or selected line range up by one line.
+    pub fn move_lines_up(&mut self) -> bool {
+        let (first, last) = self.selected_line_bounds();
+        if first == 0 {
+            return false;
+        }
+        let previous = first - 1;
+        let (start, end, trailing_newline) = self.line_block_span(previous, last);
+        let contents = self.line_contents(previous, last);
+        let mut rotated = Vec::with_capacity(contents.len());
+        rotated.extend(contents[1..].iter().cloned());
+        rotated.push(contents[0].clone());
+        let mut replacement = rotated.join("\n");
+        if trailing_newline {
+            replacement.push('\n');
+        }
+        let has_selection = self.has_selection();
+        let boundary = Position::new(last + 1, 0);
+        let map_pos = |position: Position| -> Position {
+            if has_selection && position == boundary {
+                return Position::new(last, 0);
+            }
+            let line = if position.line == previous {
+                last
+            } else if position.line > previous && position.line <= last {
+                position.line - 1
+            } else {
+                position.line
+            };
+            Position::new(line, position.col)
+        };
+        let cursor_after = map_pos(self.cursor());
+        let anchor_after = self.anchor().map(map_pos);
+        self.apply_structural_replacement(start, end, &replacement, cursor_after, anchor_after)
+    }
+
+    /// Move the current line or selected line range down by one line.
+    pub fn move_lines_down(&mut self) -> bool {
+        let (first, last) = self.selected_line_bounds();
+        if last >= self.last_content_line() {
+            return false;
+        }
+        let next = last + 1;
+        let (start, end, trailing_newline) = self.line_block_span(first, next);
+        let contents = self.line_contents(first, next);
+        let mut rotated = Vec::with_capacity(contents.len());
+        rotated.push(contents.last().cloned().unwrap_or_default());
+        rotated.extend(contents[..contents.len().saturating_sub(1)].iter().cloned());
+        let mut replacement = rotated.join("\n");
+        if trailing_newline {
+            replacement.push('\n');
+        }
+        let has_selection = self.has_selection();
+        let boundary = Position::new(last + 1, 0);
+        let map_pos = |position: Position| -> Position {
+            if has_selection && position == boundary {
+                return Position::new(last + 2, 0);
+            }
+            let line = if position.line == next {
+                first
+            } else if position.line >= first && position.line <= last {
+                position.line + 1
+            } else {
+                position.line
+            };
+            Position::new(line, position.col)
+        };
+        let cursor_after = map_pos(self.cursor());
+        let anchor_after = self.anchor().map(map_pos);
+        self.apply_structural_replacement(start, end, &replacement, cursor_after, anchor_after)
+    }
+
+    /// Duplicate the current line or selected line range below itself.
+    pub fn duplicate_lines_down(&mut self) -> bool {
+        if self.rope.len_chars() == 0 {
+            return false;
+        }
+        let (first, last) = self.selected_line_bounds();
+        let (start, end, trailing_newline) = self.line_block_span(first, last);
+        let contents = self.line_contents(first, last);
+        let block_join = contents.join("\n");
+        let original = self.rope.slice(start..end).to_string();
+        let replacement = if trailing_newline {
+            format!("{original}{block_join}\n")
+        } else {
+            format!("{original}\n{block_join}")
+        };
+        let shift = last - first + 1;
+        let has_selection = self.has_selection();
+        let boundary = Position::new(last + 1, 0);
+        let map_pos = |position: Position| -> Position {
+            if has_selection && position == boundary {
+                return Position::new(last + 1 + shift, 0);
+            }
+            let line = if position.line >= first && position.line <= last {
+                position.line + shift
+            } else {
+                position.line
+            };
+            Position::new(line, position.col)
+        };
+        let cursor_after = map_pos(self.cursor());
+        let anchor_after = self.anchor().map(map_pos);
+        self.apply_structural_replacement(start, end, &replacement, cursor_after, anchor_after)
+    }
+
+    /// Delete the current line or selected line range.
+    pub fn delete_lines(&mut self) -> bool {
+        if self.rope.len_chars() == 0 {
+            return false;
+        }
+        let (first, last) = self.selected_line_bounds();
+        if last + 1 < self.rope.len_lines() {
+            let start = self.rope.line_to_char(first);
+            let end = self.line_full_end_char(last);
+            let cursor_after = Position::new(first, 0);
+            return self.apply_structural_replacement(start, end, "", cursor_after, None);
+        }
+        let end = self.rope.line_to_char(last) + self.line_len(last);
+        if first == 0 {
+            return self.apply_structural_replacement(0, end, "", Position::new(0, 0), None);
+        }
+        let start = self.rope.line_to_char(first);
+        let previous_line = first - 1;
+        let previous_len = self.line_len(previous_line);
+        self.apply_structural_replacement(
+            start - 1,
+            end,
+            "",
+            Position::new(previous_line, previous_len),
+            None,
+        )
+    }
+
     /// Insert text at the cursor, replacing any active selection.
     pub fn insert_text(&mut self, text: &str) {
         if text.is_empty() {
@@ -1970,6 +2378,302 @@ foo end
         assert!(total <= MAX_UNDO_BYTES, "undo bytes {total} exceed budget");
         assert!(buffer.undo());
         assert_eq!(buffer.text(), first);
+    }
+
+    #[test]
+    fn toggle_block_comment_remaps_cursor_anchor_and_undoes() {
+        let mut buffer = TextBuffer::from_text("x");
+        buffer.set_cursor(Position::new(0, 1), false);
+        assert!(buffer.toggle_block_comment("/*", "*/"));
+        assert_eq!(buffer.text(), "/*x*/");
+        assert_eq!(buffer.cursor(), Position::new(0, 3));
+        assert!(buffer.toggle_block_comment("/*", "*/"));
+        assert_eq!(buffer.text(), "x");
+        assert_eq!(buffer.cursor(), Position::new(0, 1));
+
+        let mut buffer = TextBuffer::from_text("first\nsecond\nlast");
+        buffer.set_cursor(Position::new(0, 2), false);
+        buffer.set_cursor(Position::new(1, 4), true);
+        assert_eq!(buffer.selection().unwrap().start, Position::new(0, 2));
+        assert_eq!(buffer.selection().unwrap().end, Position::new(1, 4));
+        assert!(buffer.toggle_block_comment("/*", "*/"));
+        assert_eq!(buffer.text(), "/*first\nsecond*/\nlast");
+        assert_eq!(buffer.cursor(), Position::new(1, 4));
+        assert_eq!(buffer.anchor(), Some(Position::new(0, 4)));
+        assert!(buffer.undo());
+        assert_eq!(buffer.text(), "first\nsecond\nlast");
+        assert_eq!(buffer.cursor(), Position::new(1, 4));
+        assert_eq!(buffer.anchor(), Some(Position::new(0, 2)));
+        assert!(buffer.redo());
+        assert_eq!(buffer.cursor(), Position::new(1, 4));
+        assert_eq!(buffer.anchor(), Some(Position::new(0, 4)));
+        assert!(buffer.toggle_block_comment("/*", "*/"));
+        assert_eq!(buffer.text(), "first\nsecond\nlast");
+        assert_eq!(buffer.cursor(), Position::new(1, 4));
+        assert_eq!(buffer.anchor(), Some(Position::new(0, 2)));
+
+        let mut buffer = TextBuffer::from_text("αβ\nγ\nδ");
+        buffer.set_cursor(Position::new(0, 1), false);
+        buffer.set_cursor(Position::new(2, 1), true);
+        assert!(buffer.toggle_block_comment("⟪", "⟫"));
+        assert_eq!(buffer.text(), "⟪αβ\nγ\nδ⟫");
+        assert_eq!(buffer.cursor(), Position::new(2, 1));
+        assert_eq!(buffer.anchor(), Some(Position::new(0, 2)));
+        assert!(buffer.undo());
+        assert_eq!(buffer.text(), "αβ\nγ\nδ");
+        assert_eq!(buffer.cursor(), Position::new(2, 1));
+        assert_eq!(buffer.anchor(), Some(Position::new(0, 1)));
+        assert!(buffer.toggle_block_comment("⟪", "⟫"));
+        assert_eq!(buffer.text(), "⟪αβ\nγ\nδ⟫");
+        assert_eq!(buffer.cursor(), Position::new(2, 1));
+        assert_eq!(buffer.anchor(), Some(Position::new(0, 2)));
+        assert!(buffer.toggle_block_comment("⟪", "⟫"));
+        assert_eq!(buffer.text(), "αβ\nγ\nδ");
+        assert_eq!(buffer.cursor(), Position::new(2, 1));
+        assert_eq!(buffer.anchor(), Some(Position::new(0, 1)));
+    }
+
+    #[test]
+    fn line_operations_map_selection_boundary_and_undo() {
+        for (original, operation, expected_text, expected_start, expected_end, expected_cursor) in [
+            (
+                "one\ntwo\nthree\nfour",
+                "up",
+                "two\none\nthree\nfour",
+                Position::new(0, 0),
+                Position::new(1, 0),
+                Position::new(1, 0),
+            ),
+            (
+                "one\ntwo\nthree\nfour",
+                "down",
+                "one\nthree\ntwo\nfour",
+                Position::new(2, 0),
+                Position::new(3, 0),
+                Position::new(3, 0),
+            ),
+            (
+                "one\ntwo\nthree\nfour",
+                "duplicate",
+                "one\ntwo\ntwo\nthree\nfour",
+                Position::new(2, 0),
+                Position::new(3, 0),
+                Position::new(3, 0),
+            ),
+        ] {
+            let mut buffer = TextBuffer::from_text(original);
+            buffer.set_cursor(Position::new(1, 0), false);
+            buffer.set_cursor(Position::new(2, 0), true);
+            let changed = match operation {
+                "up" => buffer.move_lines_up(),
+                "down" => buffer.move_lines_down(),
+                _ => buffer.duplicate_lines_down(),
+            };
+            assert!(changed);
+            assert_eq!(buffer.text(), expected_text);
+            let selection = buffer.selection().unwrap();
+            assert_eq!(selection.start, expected_start);
+            assert_eq!(selection.end, expected_end);
+            assert_eq!(buffer.cursor(), expected_cursor);
+            assert!(buffer.undo());
+            assert_eq!(buffer.text(), original);
+            let selection = buffer.selection().unwrap();
+            assert_eq!(selection.start, Position::new(1, 0));
+            assert_eq!(selection.end, Position::new(2, 0));
+            assert_eq!(buffer.cursor(), Position::new(2, 0));
+            assert_eq!(buffer.anchor(), Some(Position::new(1, 0)));
+        }
+
+        // Reverse selection: the boundary endpoint is the anchor.
+        let mut buffer = TextBuffer::from_text("one\ntwo\nthree\nfour");
+        buffer.set_cursor(Position::new(2, 0), false);
+        buffer.set_cursor(Position::new(1, 0), true);
+        assert!(buffer.move_lines_down());
+        assert_eq!(buffer.text(), "one\nthree\ntwo\nfour");
+        assert_eq!(buffer.selection().unwrap().start, Position::new(2, 0));
+        assert_eq!(buffer.selection().unwrap().end, Position::new(3, 0));
+        assert_eq!(buffer.cursor(), Position::new(2, 0));
+        assert_eq!(buffer.anchor(), Some(Position::new(3, 0)));
+        assert!(buffer.undo());
+        assert_eq!(buffer.text(), "one\ntwo\nthree\nfour");
+        assert_eq!(buffer.cursor(), Position::new(1, 0));
+        assert_eq!(buffer.anchor(), Some(Position::new(2, 0)));
+
+        // Multi-line selection with trailing newline.
+        let mut buffer = TextBuffer::from_text("one\ntwo\nthree\nfour\n");
+        buffer.set_cursor(Position::new(1, 0), false);
+        buffer.set_cursor(Position::new(3, 0), true);
+        assert!(buffer.move_lines_down());
+        assert_eq!(buffer.text(), "one\nfour\ntwo\nthree\n");
+        assert_eq!(buffer.selection().unwrap().start, Position::new(2, 0));
+        assert_eq!(buffer.selection().unwrap().end, Position::new(4, 0));
+        assert_eq!(buffer.cursor(), Position::new(4, 0));
+        assert_eq!(buffer.anchor(), Some(Position::new(2, 0)));
+        assert!(buffer.undo());
+        assert_eq!(buffer.text(), "one\ntwo\nthree\nfour\n");
+        assert_eq!(buffer.selection().unwrap().start, Position::new(1, 0));
+        assert_eq!(buffer.selection().unwrap().end, Position::new(3, 0));
+        assert_eq!(buffer.cursor(), Position::new(3, 0));
+        assert_eq!(buffer.anchor(), Some(Position::new(1, 0)));
+
+        buffer.set_cursor(Position::new(3, 0), false);
+        buffer.set_cursor(Position::new(1, 0), true);
+        assert!(buffer.move_lines_up());
+        assert_eq!(buffer.text(), "two\nthree\none\nfour\n");
+        assert_eq!(buffer.selection().unwrap().start, Position::new(0, 0));
+        assert_eq!(buffer.selection().unwrap().end, Position::new(2, 0));
+        assert_eq!(buffer.cursor(), Position::new(0, 0));
+        assert_eq!(buffer.anchor(), Some(Position::new(2, 0)));
+        assert!(buffer.undo());
+        assert_eq!(buffer.text(), "one\ntwo\nthree\nfour\n");
+        assert_eq!(buffer.selection().unwrap().start, Position::new(1, 0));
+        assert_eq!(buffer.selection().unwrap().end, Position::new(3, 0));
+        assert_eq!(buffer.cursor(), Position::new(1, 0));
+        assert_eq!(buffer.anchor(), Some(Position::new(3, 0)));
+    }
+
+    #[test]
+    fn structural_move_with_unchanged_text_still_updates_cursor_and_undo() {
+        let mut buffer = TextBuffer::from_text("a\na\nb\n");
+        buffer.set_cursor(Position::new(0, 0), false);
+        assert!(buffer.move_lines_down());
+        assert_eq!(buffer.text(), "a\na\nb\n");
+        assert_eq!(buffer.cursor(), Position::new(1, 0));
+        assert!(buffer.can_undo());
+        assert!(buffer.undo());
+        assert_eq!(buffer.text(), "a\na\nb\n");
+        assert_eq!(buffer.cursor(), Position::new(0, 0));
+        assert!(buffer.redo());
+        assert_eq!(buffer.text(), "a\na\nb\n");
+        assert_eq!(buffer.cursor(), Position::new(1, 0));
+
+        buffer.set_cursor(Position::new(1, 0), false);
+        assert!(buffer.move_lines_up());
+        assert_eq!(buffer.text(), "a\na\nb\n");
+        assert_eq!(buffer.cursor(), Position::new(0, 0));
+
+        // True no-op with unchanged text and cursor must not pollute undo.
+        let mut buffer = TextBuffer::from_text("abc");
+        assert!(!buffer.apply_structural_replacement(0, 3, "abc", Position::new(0, 0), None));
+        assert!(!buffer.can_undo());
+    }
+
+    #[test]
+    fn toggle_line_comment_adds_removes_and_undoes() {
+        let mut buffer = TextBuffer::from_text("fn main() {\n    let x = 1;\n}\n");
+        buffer.set_cursor(Position::new(1, 8), false);
+        assert!(buffer.toggle_line_comment("//"));
+        assert_eq!(buffer.text(), "fn main() {\n    // let x = 1;\n}\n");
+        assert!(buffer.toggle_line_comment("//"));
+        assert_eq!(buffer.text(), "fn main() {\n    let x = 1;\n}\n");
+        assert!(buffer.undo());
+        assert_eq!(buffer.text(), "fn main() {\n    // let x = 1;\n}\n");
+        assert!(buffer.undo());
+        assert_eq!(buffer.text(), "fn main() {\n    let x = 1;\n}\n");
+        assert!(!buffer.toggle_line_comment("   "));
+        assert!(buffer.can_redo());
+    }
+
+    #[test]
+    fn toggle_line_comment_mixed_multiline_leaves_blank_lines() {
+        let mut buffer = TextBuffer::from_text("a\n\n  // b\nc\n");
+        buffer.set_cursor(Position::new(0, 0), false);
+        buffer.set_cursor(Position::new(3, 1), true);
+        assert!(buffer.toggle_line_comment("//"));
+        assert_eq!(buffer.text(), "// a\n\n  // b\n// c\n");
+        assert!(buffer.toggle_line_comment("//"));
+        assert_eq!(buffer.text(), "a\n\n  b\nc\n");
+    }
+
+    #[test]
+    fn move_lines_up_and_down_preserve_selection_and_undo() {
+        let mut buffer = TextBuffer::from_text("one\ntwo\nthree\nfour\n");
+        buffer.set_cursor(Position::new(2, 1), false);
+        assert!(buffer.move_lines_up());
+        assert_eq!(buffer.text(), "one\nthree\ntwo\nfour\n");
+        assert_eq!(buffer.cursor(), Position::new(1, 1));
+        assert!(buffer.move_lines_down());
+        assert_eq!(buffer.text(), "one\ntwo\nthree\nfour\n");
+        assert_eq!(buffer.cursor(), Position::new(2, 1));
+        assert!(buffer.move_lines_down());
+        assert_eq!(buffer.text(), "one\ntwo\nfour\nthree\n");
+        assert!(!buffer.move_lines_down());
+        assert!(buffer.undo());
+        assert_eq!(buffer.text(), "one\ntwo\nthree\nfour\n");
+        assert_eq!(buffer.cursor(), Position::new(2, 1));
+
+        buffer.set_cursor(Position::new(0, 0), false);
+        assert!(!buffer.move_lines_up());
+        buffer.set_cursor(Position::new(1, 0), false);
+        buffer.set_cursor(Position::new(2, 3), true);
+        assert!(buffer.move_lines_up());
+        assert_eq!(buffer.text(), "two\nthree\none\nfour\n");
+        assert!(buffer.undo());
+        assert_eq!(buffer.text(), "one\ntwo\nthree\nfour\n");
+        assert_eq!(buffer.selection().unwrap().start, Position::new(1, 0));
+        assert_eq!(buffer.selection().unwrap().end, Position::new(2, 3));
+    }
+
+    #[test]
+    fn duplicate_and_delete_lines_are_single_undo_steps() {
+        let mut buffer = TextBuffer::from_text("alpha\nbeta\ngamma");
+        buffer.set_cursor(Position::new(0, 2), false);
+        assert!(buffer.duplicate_lines_down());
+        assert_eq!(buffer.text(), "alpha\nalpha\nbeta\ngamma");
+        assert_eq!(buffer.cursor(), Position::new(1, 2));
+        assert!(buffer.undo());
+        assert_eq!(buffer.text(), "alpha\nbeta\ngamma");
+
+        buffer.set_cursor(Position::new(0, 0), false);
+        buffer.set_cursor(Position::new(1, 2), true);
+        assert!(buffer.duplicate_lines_down());
+        assert_eq!(buffer.text(), "alpha\nbeta\nalpha\nbeta\ngamma");
+        assert!(buffer.undo());
+        assert_eq!(buffer.text(), "alpha\nbeta\ngamma");
+
+        buffer.set_cursor(Position::new(1, 1), false);
+        assert!(buffer.delete_lines());
+        assert_eq!(buffer.text(), "alpha\ngamma");
+        assert_eq!(buffer.cursor(), Position::new(1, 0));
+        assert!(buffer.undo());
+        assert_eq!(buffer.text(), "alpha\nbeta\ngamma");
+        assert_eq!(buffer.cursor(), Position::new(1, 1));
+
+        buffer.set_cursor(Position::new(2, 1), false);
+        assert!(buffer.delete_lines());
+        assert_eq!(buffer.text(), "alpha\nbeta");
+        assert_eq!(buffer.cursor(), Position::new(1, 4));
+        assert!(buffer.delete_lines());
+        assert_eq!(buffer.text(), "alpha");
+        assert!(buffer.delete_lines());
+        assert_eq!(buffer.text(), "");
+        assert!(!buffer.delete_lines());
+    }
+
+    #[test]
+    fn toggle_block_comment_wraps_and_unwraps_selection() {
+        let mut buffer = TextBuffer::from_text("first\nsecond\n");
+        buffer.set_cursor(Position::new(0, 0), false);
+        buffer.set_cursor(Position::new(1, 6), true);
+        assert!(buffer.toggle_block_comment("/*", "*/"));
+        assert_eq!(buffer.text(), "/*first\nsecond*/\n");
+        assert!(buffer.toggle_block_comment("/*", "*/"));
+        assert_eq!(buffer.text(), "first\nsecond\n");
+        assert!(!buffer.toggle_block_comment("", "*/"));
+    }
+
+    #[test]
+    fn move_lines_handles_no_trailing_newline_and_crlf_normalization() {
+        let mut buffer = TextBuffer::from_text("a\r\nb\r\nc");
+        buffer.set_cursor(Position::new(1, 0), false);
+        assert!(buffer.move_lines_down());
+        assert_eq!(buffer.text(), "a\nc\nb");
+        assert!(buffer.move_lines_up());
+        assert_eq!(buffer.text(), "a\nb\nc");
+        buffer.set_cursor(Position::new(2, 1), false);
+        assert!(buffer.duplicate_lines_down());
+        assert_eq!(buffer.text(), "a\nb\nc\nc");
+        assert_eq!(buffer.cursor(), Position::new(3, 1));
     }
 
     #[test]

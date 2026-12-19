@@ -754,7 +754,7 @@ pub(crate) fn render_palette(
                     y,
                     item.hint,
                     row_rect.right().saturating_sub(1),
-                    Style::default().fg(theme.fg_muted).bg(bg),
+                    Style::default().fg(theme.muted_on(bg)).bg(bg),
                 );
             }
         }
@@ -991,7 +991,7 @@ pub(crate) fn render_global_search(
                     y,
                     &location,
                     row_rect.right().saturating_sub(1),
-                    Style::default().fg(theme.fg_muted).bg(bg),
+                    Style::default().fg(theme.muted_on(bg)).bg(bg),
                 );
                 let text_x = row_rect.x + 1 + location_width;
                 let base = Style::default()

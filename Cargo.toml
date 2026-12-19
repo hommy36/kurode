@@ -1,9 +1,10 @@
 [workspace]
 resolver = "3"
-members = [
+    members = [
     "crates/app",
     "crates/config",
     "crates/core",
+    "crates/extension",
     "crates/lsp",
     "crates/plugin",
     "crates/review",
@@ -11,6 +12,8 @@ members = [
     "crates/syntax",
     "crates/term",
     "crates/ui",
+    "extensions/cmake",
+    "extensions/cpp",
 ]
 
 [workspace.package]

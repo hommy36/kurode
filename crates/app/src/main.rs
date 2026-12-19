@@ -15,6 +15,7 @@ use clap::Parser;
 use crossterm::event::EventStream;
 use futures_util::StreamExt;
 use kurode_config::{Config, LanguagesConfig};
+use kurode_extension::ExtensionRegistry;
 use ratatui::Terminal;
 use ratatui::backend::CrosstermBackend;
 use tokio::sync::mpsc::UnboundedReceiver;
@@ -74,23 +75,42 @@ async fn run_async(cli: Cli) -> anyhow::Result<()> {
     let (workspace_root, initial_file) = resolve_launch_path(&cli.path)?;
 
     let config_dir = kurode_config::config_dir();
-    let (config, languages, themes, warnings) = match kurode_config::load_from_dir(&config_dir) {
-        Ok(loaded) => (
-            loaded.config,
-            loaded.languages,
-            loaded.themes,
-            loaded.warnings,
-        ),
+    let mut extensions = ExtensionRegistry::new();
+    let mut warnings = Vec::new();
+    for (label, source) in [
+        ("kurode-ext-cpp", kurode_ext_cpp::MANIFEST_SOURCE),
+        ("kurode-ext-cmake", kurode_ext_cmake::MANIFEST_SOURCE),
+    ] {
+        if let Err(error) = extensions.register_source(source) {
+            warnings.push(format!("extension {label}: {error}"));
+        }
+    }
+    let base_languages = match extensions.languages_config() {
+        Ok(languages) => languages,
         Err(error) => {
-            let warning = format!("config: {error}");
-            (
-                Config::default(),
-                LanguagesConfig::default(),
-                BTreeMap::new(),
-                vec![warning],
-            )
+            warnings.push(format!("extensions: {error}"));
+            LanguagesConfig::builtin()
         }
     };
+    let (config, languages, themes, config_warnings) =
+        match kurode_config::load_from_dir_with_base(&config_dir, base_languages.clone()) {
+            Ok(loaded) => (
+                loaded.config,
+                loaded.languages,
+                loaded.themes,
+                loaded.warnings,
+            ),
+            Err(error) => {
+                let warning = format!("config: {error}");
+                (
+                    Config::default(),
+                    base_languages,
+                    BTreeMap::new(),
+                    vec![warning],
+                )
+            }
+        };
+    warnings.extend(config_warnings);
 
     let (events_tx, mut events_rx) = tokio::sync::mpsc::unbounded_channel();
     let (review_tx, mut review_rx) = tokio::sync::mpsc::unbounded_channel();
@@ -99,6 +119,7 @@ async fn run_async(cli: Cli) -> anyhow::Result<()> {
     let (syntax_tx, mut syntax_rx) =
         tokio::sync::mpsc::unbounded_channel::<kurode_syntax::SyntaxParseResult>();
     let (lsp_tx, mut lsp_rx) = tokio::sync::mpsc::unbounded_channel::<kurode_lsp::LspEvent>();
+    let (scm_tx, mut scm_rx) = tokio::sync::mpsc::unbounded_channel::<crate::app::ScmEvent>();
     let _guard = TerminalGuard::enter().context("failed to initialize terminal")?;
     let backend = CrosstermBackend::new(io::stdout());
     let mut terminal = Terminal::new(backend).context("failed to create terminal backend")?;
@@ -111,6 +132,7 @@ async fn run_async(cli: Cli) -> anyhow::Result<()> {
         search: search_tx,
         syntax: syntax_tx,
         lsp: lsp_tx,
+        scm: scm_tx,
     };
     let mut app = App::new(
         workspace_root,
@@ -134,6 +156,7 @@ async fn run_async(cli: Cli) -> anyhow::Result<()> {
         &mut search_rx,
         &mut syntax_rx,
         &mut lsp_rx,
+        &mut scm_rx,
     )
     .await;
     // Drain queued terminal sequences (for example OSC 52 clipboard writes)
@@ -145,6 +168,7 @@ async fn run_async(cli: Cli) -> anyhow::Result<()> {
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn run_event_loop(
     terminal: &mut Terminal<CrosstermBackend<io::Stdout>>,
     app: &mut App,
@@ -153,6 +177,7 @@ async fn run_event_loop(
     search_rx: &mut UnboundedReceiver<kurode_search::SearchEvent>,
     syntax_rx: &mut UnboundedReceiver<kurode_syntax::SyntaxParseResult>,
     lsp_rx: &mut UnboundedReceiver<kurode_lsp::LspEvent>,
+    scm_rx: &mut UnboundedReceiver<crate::app::ScmEvent>,
 ) -> anyhow::Result<()> {
     let mut events = EventStream::new();
     let mut dirty = true;
@@ -207,6 +232,10 @@ async fn run_event_loop(
             }
             Some(event) = lsp_rx.recv() => {
                 app.handle_lsp_event(event);
+                dirty = true;
+            }
+            Some(event) = scm_rx.recv() => {
+                app.handle_scm_event(event);
                 dirty = true;
             }
             _ = wait_until(activity_at) => {
